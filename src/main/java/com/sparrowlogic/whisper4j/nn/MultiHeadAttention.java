@@ -133,14 +133,14 @@ public final class MultiHeadAttention {
 
     /**
      * Append new rearranged-heads data to existing cache.
-     * Matches Python whisper reference: torch.cat([cache, output], dim=1).
      * Cache layout: (batch*nHead, seqLen, headDim) — contiguous per head.
-     * Allocates a new result tensor each step (same as torch.cat).
+     * Uses persistent allocation to reduce GC pressure during decode steps.
      */
     private static Tensor appendHeadsCache(final Map<String, Tensor> cache, final String key,
                                            final Tensor newVal) {
         Tensor existing = cache.get(key);
         if (existing == null) {
+            // First call: store directly (already persistent from rearrangeToHeads)
             cache.put(key, newVal);
             return newVal;
         }
@@ -151,7 +151,8 @@ public final class MultiHeadAttention {
         int totalLen = existLen + newLen;
         long hdBytes = (long) headDim * Float.BYTES;
 
-        Tensor result = Tensor.allocateNative(batchHeads, totalLen, headDim);
+        // Use persistent allocation to avoid GC pressure during autoregressive decode
+        Tensor result = Tensor.allocatePersistent(batchHeads, totalLen, headDim);
         for (int h = 0; h < batchHeads; h++) {
             long dstOff = (long) h * totalLen * hdBytes;
             MemorySegment.copy(existing.segment(), (long) h * existLen * hdBytes,

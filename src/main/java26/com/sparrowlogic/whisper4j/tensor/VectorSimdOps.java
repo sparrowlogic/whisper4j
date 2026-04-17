@@ -39,6 +39,36 @@ final class VectorSimdOps implements SimdOps.VectorOpsDelegate {
     }
 
     @Override
+    public float dotF16(final MemorySegment a, final long aByteOff,
+                        final MemorySegment bF16, final long bByteOff, final int len) {
+        // Dequantize F16→F32 in chunks and FMA with the F32 vector.
+        // Process SPECIES.length() floats at a time.
+        int i = 0;
+        int vlen = SPECIES.length();
+        int bound = SPECIES.loopBound(len);
+        var acc = FloatVector.zero(SPECIES);
+        float[] tmp = new float[vlen];
+        for (; i < bound; i += vlen) {
+            long aOff = aByteOff + (long) i * Float.BYTES;
+            long bOff = bByteOff + (long) i * 2; // F16 = 2 bytes each
+            // Dequantize F16 block into tmp buffer
+            for (int j = 0; j < vlen; j++) {
+                tmp[j] = Float.float16ToFloat(bF16.get(SimdOps.SHORT_LE, bOff + (long) j * 2));
+            }
+            var va = FloatVector.fromMemorySegment(SPECIES, a, aOff, ByteOrder.LITTLE_ENDIAN);
+            var vb = FloatVector.fromArray(SPECIES, tmp, 0);
+            acc = va.fma(vb, acc);
+        }
+        float sum = acc.reduceLanes(VectorOperators.ADD);
+        for (; i < len; i++) {
+            float ai = a.get(SimdOps.FLOAT_LE, aByteOff + (long) i * Float.BYTES);
+            float bi = Float.float16ToFloat(bF16.get(SimdOps.SHORT_LE, bByteOff + (long) i * 2));
+            sum += ai * bi;
+        }
+        return sum;
+    }
+
+    @Override
     public void add(final MemorySegment a, final MemorySegment b,
                     final MemorySegment out, final int len) {
         int i = 0;

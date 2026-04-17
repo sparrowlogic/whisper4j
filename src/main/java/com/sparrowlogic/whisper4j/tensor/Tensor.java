@@ -22,9 +22,15 @@ public final class Tensor {
     private final int[] shape;
     private final int[] strides;
     private final int size;
+    private final MemorySegment f16Segment;
 
     private Tensor(final MemorySegment segment, final int[] shape) {
+        this(segment, null, shape);
+    }
+
+    private Tensor(final MemorySegment segment, final MemorySegment f16Segment, final int[] shape) {
         this.segment = segment;
+        this.f16Segment = f16Segment;
         this.shape = shape;
         this.strides = computeStrides(shape);
         this.size = elementCount(shape);
@@ -50,6 +56,18 @@ public final class Tensor {
 
     public static Tensor ofSegment(final MemorySegment segment, final int... shape) {
         return new Tensor(segment, shape);
+    }
+
+    /** Tensor with both F32 (for BLAS) and F16 (for bandwidth-efficient M=1 matmul). */
+    public static Tensor ofF16Segment(final MemorySegment f32Segment,
+                                      final MemorySegment f16Segment,
+                                      final int... shape) {
+        return new Tensor(f32Segment, f16Segment, shape);
+    }
+
+    /** The F16 backing segment, or null. Each element is 2 bytes (IEEE 754 half). */
+    public MemorySegment f16Segment() {
+        return this.f16Segment;
     }
 
     /** Allocate off-heap tensor, optionally zeroed. */
@@ -340,7 +358,7 @@ public final class Tensor {
      * B shape: (..., N, K) — BLAS transposes internally, no allocation needed.
      * Result: (..., M, N).
      */
-    @SuppressWarnings("checkstyle:LocalVariableName")
+    @SuppressWarnings({"checkstyle:LocalVariableName", "checkstyle:NPathComplexity"})
     public Tensor matmulTransB(final Tensor b, final float alpha) {
         int M = this.shape[this.shape.length - 2];
         int K = this.shape[this.shape.length - 1];
@@ -350,6 +368,25 @@ public final class Tensor {
         }
         int batch = this.size / (M * K);
         Tensor out = Tensor.allocateNative(this.matmulShape(M, N));
+
+        // M=1 F16 fast path: dot product directly from F16 weights, halving bandwidth.
+        // Only used when BLAS is not available — on Apple Silicon, AMX-accelerated
+        // BLAS is faster than NEON even with the F32 bandwidth overhead.
+        if (M == 1 && b.f16Segment() != null && !AccelerateBlas.isAvailable()) {
+            boolean bBatched = b.size > N * K;
+            SimdOps simd = SimdOps.get();
+            for (int bi = 0; bi < batch; bi++) {
+                long aOff = (long) bi * K * Float.BYTES;
+                long bBase = bBatched ? (long) bi * N * K * 2 : 0; // F16 = 2 bytes
+                long cOff = (long) bi * N * Float.BYTES;
+                for (int j = 0; j < N; j++) {
+                    float dot = simd.dotF16(this.segment, aOff,
+                            b.f16Segment(), bBase + (long) j * K * 2, K);
+                    out.segment.set(FLOAT_LE, cOff + (long) j * Float.BYTES, dot * alpha);
+                }
+            }
+            return out;
+        }
 
         // M=1 SIMD fallback when BLAS not available
         if (M == 1 && !AccelerateBlas.isAvailable()) {

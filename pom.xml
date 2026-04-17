@@ -265,6 +265,29 @@
                             </additionalClasspathElements>
                         </configuration>
                     </plugin>
+                    <!-- Copy multi-release Vector API classes into main output so they're
+                         available when running from exploded classes on the module path.
+                         Multi-release resolution only works from JAR files, not exploded dirs. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <version>3.3.1</version>
+                        <executions>
+                            <execution>
+                                <id>copy-vector-classes</id>
+                                <phase>compile</phase>
+                                <goals><goal>copy-resources</goal></goals>
+                                <configuration>
+                                    <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>${project.build.outputDirectory}/META-INF/versions/26</directory>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
                 </plugins>
             </build>
         </profile>

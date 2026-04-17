@@ -187,6 +187,34 @@ public final class Tensor {
         return new Tensor(this.segment.asSlice(byteOff, byteLen), this.concatShape(to - from));
     }
 
+    /**
+     * Slice along the last dimension: extracts columns [from, to) from each row.
+     * For single-row tensors (batch*seq=1), this is zero-copy via asSlice.
+     * For multi-row, requires a strided copy.
+     */
+    public Tensor sliceLast(final int from, final int to) {
+        int lastDim = this.shape[this.shape.length - 1];
+        int sliceWidth = to - from;
+        int outerSize = this.size / lastDim;
+        int[] newShape = this.shape.clone();
+        newShape[newShape.length - 1] = sliceWidth;
+        // Fast path: single row — contiguous, zero-copy
+        if (outerSize == 1) {
+            long byteOff = (long) from * Float.BYTES;
+            long byteLen = (long) sliceWidth * Float.BYTES;
+            return new Tensor(this.segment.asSlice(byteOff, byteLen), newShape);
+        }
+        // Multi-row: strided copy
+        Tensor out = Tensor.allocateNative(newShape);
+        long sliceBytes = (long) sliceWidth * Float.BYTES;
+        for (int i = 0; i < outerSize; i++) {
+            long srcOff = ((long) i * lastDim + from) * Float.BYTES;
+            long dstOff = (long) i * sliceWidth * Float.BYTES;
+            MemorySegment.copy(this.segment, srcOff, out.segment, dstOff, sliceBytes);
+        }
+        return out;
+    }
+
     /** Transpose last two dimensions — direct segment-to-segment copy. */
     public Tensor transpose() {
         int rows = this.shape[this.shape.length - 2];

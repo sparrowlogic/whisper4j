@@ -19,6 +19,14 @@ public final class Linear {
         this.bias = bias;
     }
 
+    public Tensor weightT() {
+        return this.weightT;
+    }
+
+    public @Nullable Tensor bias() {
+        return this.bias;
+    }
+
     /** Compute {@code x @ W^T + b}. */
     public Tensor forward(final Tensor x) {
         Tensor out = x.matmul(this.weightT);

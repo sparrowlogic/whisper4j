@@ -28,7 +28,7 @@ final class VectorSimdOps implements SimdOps.VectorOpsDelegate {
                     aByteOff + byteI, ByteOrder.LITTLE_ENDIAN);
             var vb = FloatVector.fromMemorySegment(SPECIES, b,
                     bByteOff + byteI, ByteOrder.LITTLE_ENDIAN);
-            acc = acc.add(va.mul(vb));
+            acc = va.fma(vb, acc); // fused multiply-accumulate: acc += va * vb
         }
         float sum = acc.reduceLanes(VectorOperators.ADD);
         for (; i < len; i++) {
@@ -122,7 +122,7 @@ final class VectorSimdOps implements SimdOps.VectorOpsDelegate {
             long bIdx = bRowOff + (long) j * Float.BYTES;
             var vc = FloatVector.fromMemorySegment(SPECIES, outSeg, outIdx, ByteOrder.LITTLE_ENDIAN);
             var vb = FloatVector.fromMemorySegment(SPECIES, bSeg, bIdx, ByteOrder.LITTLE_ENDIAN);
-            vc.add(vx.mul(vb)).intoMemorySegment(outSeg, outIdx, ByteOrder.LITTLE_ENDIAN);
+            vx.fma(vb, vc).intoMemorySegment(outSeg, outIdx, ByteOrder.LITTLE_ENDIAN);
         }
         for (; j < n; j++) {
             long outIdx = cOff + (long) j * Float.BYTES;
@@ -142,7 +142,7 @@ final class VectorSimdOps implements SimdOps.VectorOpsDelegate {
                                    final float[] scores) {
         int simdBound = SPECIES.loopBound(headDim);
 
-        // QK^T with SIMD dot
+        // QK^T with SIMD FMA dot
         float maxScore = Float.NEGATIVE_INFINITY;
         for (int j = 0; j < kvLen; j++) {
             long kOff = kvBase + (long) j * headDim * Float.BYTES;
@@ -154,7 +154,7 @@ final class VectorSimdOps implements SimdOps.VectorOpsDelegate {
                         qOff + byteD, ByteOrder.LITTLE_ENDIAN);
                 var vk = FloatVector.fromMemorySegment(SPECIES, kSeg,
                         kOff + byteD, ByteOrder.LITTLE_ENDIAN);
-                acc = acc.add(vq.mul(vk));
+                acc = vq.fma(vk, acc); // fused multiply-accumulate
             }
             float dot = acc.reduceLanes(VectorOperators.ADD);
             for (; d < headDim; d++) {
@@ -175,7 +175,7 @@ final class VectorSimdOps implements SimdOps.VectorOpsDelegate {
         float invSum = 1.0f / sum;
         for (int j = 0; j < kvLen; j++) { scores[j] *= invSum; }
 
-        // AV accumulate with SIMD
+        // AV accumulate with SIMD FMA
         for (int d = 0; d < headDim; d++) {
             mSeg.set(SimdOps.FLOAT_LE, outOff + (long) d * Float.BYTES, 0f);
         }
@@ -190,7 +190,7 @@ final class VectorSimdOps implements SimdOps.VectorOpsDelegate {
                         outOff + byteD, ByteOrder.LITTLE_ENDIAN);
                 var vv = FloatVector.fromMemorySegment(SPECIES, vSeg,
                         vOff + byteD, ByteOrder.LITTLE_ENDIAN);
-                vo.add(vs.mul(vv)).intoMemorySegment(mSeg,
+                vs.fma(vv, vo).intoMemorySegment(mSeg,
                         outOff + byteD, ByteOrder.LITTLE_ENDIAN);
             }
             for (; d < headDim; d++) {

@@ -274,3 +274,17 @@ whisper4j fix: Vector API multi-release classes copied to main output for module
 | 120.0s   | ~870                 | 797                  |
 | **Avg**  | **~850**             | **~780**             |
 
+
+### Final Results (2026-04-17, all optimizations)
+
+| Platform                          | Total (ms) | RTF   | vs Corretto 26 |
+|-----------------------------------|-----------|-------|----------------|
+| Corretto 26 (no preview)          | 11,571    | 17.6x | — baseline —   |
+| Valhalla baseline + Vector API    | 10,441    | 19.5x | +10.0%         |
+| **Modified Valhalla + all opts**  | **9,475** |**21.5x**| **+18.1%**   |
+
+JDK changes: SIMD-aligned flat arrays (11 HotSpot files), ValueArrayOps API,
+FFM MemorySegment bridge, C2 intrinsic registration.
+
+whisper4j changes: Vector API module path fix, FloatVector.fma(), persistent
+KV cache, fused QKV projection, F16 dot product, Tensor.sliceLast.

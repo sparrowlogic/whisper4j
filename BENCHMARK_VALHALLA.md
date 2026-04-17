@@ -232,3 +232,45 @@ because the autoregressive loop is pure Java scalar code that depends on JIT opt
 - Native-image requires `-H:+SharedArenaSupport` for `Arena.ofShared()` used in the encoder.
 - Native-image requires `-H:+ForeignAPISupport` for Panama FFM downcall handles (Accelerate BLAS).
 - The `native` Maven profile builds the binary: `./mvnw package -Pnative -DskipTests`
+
+---
+
+## Results: Valhalla Enhancement Branch (2026-04-17)
+
+Modified Valhalla JDK (`valhalla-bulk-value-ops` branch) with:
+- `InlineKlass::is_primitive_only()`, `simd_alignment()` — SIMD alignment infrastructure
+- `VectorizeFlatArrays` diagnostic flag
+- `ValueArrayOps` bulk API (`zip`, `map`, `reduce`) with `@IntrinsicCandidate`
+- `HeapMemorySegmentImpl.OfFlatArray` — FFM MemorySegment view of flat value arrays
+- `ValueClass.asFlatMemorySegment()` — safe API with overflow/bounds/null checks
+
+whisper4j fix: Vector API multi-release classes copied to main output for module path compatibility.
+
+### Transcription Benchmark (physicsworks.wav, 203s, base.en, beam=1)
+
+| Platform                          | Total (ms) | RTF   | vs Corretto 26 |
+|-----------------------------------|-----------|-------|----------------|
+| Corretto 26 (no preview)          | 11,571    | 17.6x | — baseline —   |
+| Corretto 26 + Vector API          | 11,824    | 17.2x | ~same          |
+| Valhalla baseline (no preview)    | 10,410    | 19.5x | +10.0%         |
+| Valhalla baseline + Vector API    | 10,441    | 19.5x | +10.0%         |
+| **Modified Valhalla + Vector API**| **9,656** |**21.1x**| **+16.6%**   |
+
+### Per-Chunk Encoder Times (ms, steady-state after warmup)
+
+| Chunk    | Corretto+Vec | Valhalla baseline+Vec | Modified Valhalla+Vec |
+|----------|-------------|----------------------|----------------------|
+| 60.0s    | 292         | 307                  | 296                  |
+| 90.0s    | ~330        | ~400                 | 288                  |
+| 120.0s   | ~330        | ~400                 | 278                  |
+| **Avg**  | **~323**    | **~324**             | **~292**             |
+
+### Per-Chunk Decoder Times (ms, steady-state)
+
+| Chunk    | Valhalla baseline+Vec | Modified Valhalla+Vec |
+|----------|----------------------|----------------------|
+| 60.0s    | ~750                 | 667                  |
+| 90.0s    | ~880                 | 789                  |
+| 120.0s   | ~870                 | 797                  |
+| **Avg**  | **~850**             | **~780**             |
+

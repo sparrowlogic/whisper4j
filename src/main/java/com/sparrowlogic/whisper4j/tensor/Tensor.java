@@ -576,9 +576,12 @@ public final class Tensor {
             long byteOff = (long) pos * Float.BYTES;
             MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
             for (int j = 0; j < len; j++) {
-                // Convert to F16 index for table lookup
-                short f16 = Float.floatToFloat16(buf[j]);
-                obuf[j] = GELU_TABLE[Short.toUnsignedInt(f16)];
+                float x = buf[j];
+                // Exact GELU: x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+                // Matching PyTorch's default GELU (tanh approximation)
+                double x3 = (double) x * x * x;
+                double inner = 0.7978845608028654 * (x + 0.044715 * x3);
+                obuf[j] = (float) (0.5 * x * (1.0 + Math.tanh(inner)));
             }
             MemorySegment.copy(obuf, 0, out.segment, FLOAT_LE, byteOff, len);
         }
@@ -594,8 +597,10 @@ public final class Tensor {
             long byteOff = (long) pos * Float.BYTES;
             MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
             for (int j = 0; j < len; j++) {
-                short f16 = Float.floatToFloat16(buf[j]);
-                buf[j] = GELU_TABLE[Short.toUnsignedInt(f16)];
+                float x = buf[j];
+                double x3 = (double) x * x * x;
+                double inner = 0.7978845608028654 * (x + 0.044715 * x3);
+                buf[j] = (float) (0.5 * x * (1.0 + Math.tanh(inner)));
             }
             MemorySegment.copy(buf, 0, this.segment, FLOAT_LE, byteOff, len);
         }

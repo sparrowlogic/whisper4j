@@ -27,7 +27,7 @@ public class Benchmark {
     public static void main(String[] args) throws Exception {
         int beam = args.length > 0 ? Integer.parseInt(args[0]) : 1;
         String filter = System.getProperty("model", "");
-        var opts = new WhisperModel.TranscriptionOptions("en", "transcribe", beam, false, false, false);
+        var opts = new WhisperModel.TranscriptionOptions("en", "transcribe", beam, true, false, false);
         var wav = com.sparrowlogic.whisper4j.audio.WavParser.parse(Path.of(AUDIO));
         float[] mono = com.sparrowlogic.whisper4j.audio.Resampler.toWhisperInput(
                 wav.samples(), wav.sampleRate(), wav.channels());

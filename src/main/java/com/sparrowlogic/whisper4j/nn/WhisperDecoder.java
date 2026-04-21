@@ -180,7 +180,6 @@ public final class WhisperDecoder {
                 this.suppressBlank(last, eotToken);
             }
             this.applySuppress(last, suppressTokens, nVocab);
-            applyRepetitionPenalty(last, generated, genCount, nVocab);
 
             // Apply timestamp rules if decoding with timestamps
             if (timestampBegin > 0) {
@@ -279,7 +278,6 @@ public final class WhisperDecoder {
                 float[] last = logits.getRow(logits.dim(1) - 1);
 
                 this.applySuppress(last, suppressTokens, nVocab);
-                applyRepetitionPenalty(last, beamTokens[b], beamLengths[b], nVocab);
                 if (timestampBegin > 0) {
                     applyTimestampRules(last, beamTokens[b], beamLengths[b],
                             timestampBegin, eotToken, nVocab, false);
@@ -465,15 +463,6 @@ public final class WhisperDecoder {
         }
     }
 
-    /**
-     * No-repeat n-gram penalty: if the last (n-1) tokens match any previous (n-1)-gram,
-     * suppress the token that would complete the repeated n-gram. Uses n=3 and n=4.
-     */
-    private static void applyRepetitionPenalty(final float[] logits, final int[] generated,
-                                               final int genCount, final int nVocab) {
-        applyNgramBlock(logits, generated, genCount, 3, nVocab);
-        applyNgramBlock(logits, generated, genCount, 4, nVocab);
-    }
 
     /**
      * Apply timestamp token rules matching whisper reference (decoding.py ApplyTimestampRules).
@@ -533,35 +522,49 @@ public final class WhisperDecoder {
             }
         }
         if (lastTs >= 0) {
-            int blockUpTo = lastWasTs && !penultimateWasTs ? lastTs + 1 : lastTs;
+            // Match Python: block timestamps < last when between paired timestamps,
+            // block timestamps <= last otherwise (force non-zero segment length)
+            int blockUpTo = lastWasTs && !penultimateWasTs ? lastTs : lastTs + 1;
             for (int i = tsBegin; i < blockUpTo && i < nVocab; i++) {
+                logits[i] = Float.NEGATIVE_INFINITY;
+            }
+        }
+
+        // If sum of timestamp probabilities > max text token probability, force timestamp
+        // ref: whisper/decoding.py ApplyTimestampRules
+        float maxLogit = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < nVocab; i++) {
+            if (logits[i] > maxLogit) { maxLogit = logits[i]; }
+        }
+        double expSum = 0;
+        for (int i = 0; i < nVocab; i++) {
+            if (logits[i] > Float.NEGATIVE_INFINITY) { expSum += Math.exp(logits[i] - maxLogit); }
+        }
+        float logNorm = (float) (maxLogit + Math.log(expSum));
+        // log-softmax values
+        double tsExpSum = 0;
+        float tsMax = Float.NEGATIVE_INFINITY;
+        for (int i = tsBegin; i < nVocab; i++) {
+            float lp = logits[i] - logNorm;
+            if (lp > tsMax) { tsMax = lp; }
+        }
+        for (int i = tsBegin; i < nVocab; i++) {
+            float lp = logits[i] - logNorm;
+            if (lp > Float.NEGATIVE_INFINITY) { tsExpSum += Math.exp(lp - tsMax); }
+        }
+        float tsLogprob = (float) (Math.log(Math.max(tsExpSum, 1e-10)) + tsMax);
+        float maxTextLogprob = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < tsBegin; i++) {
+            float lp = logits[i] - logNorm;
+            if (lp > maxTextLogprob) { maxTextLogprob = lp; }
+        }
+        if (tsLogprob > maxTextLogprob) {
+            for (int i = 0; i < tsBegin; i++) {
                 logits[i] = Float.NEGATIVE_INFINITY;
             }
         }
     }
 
-    private static void applyNgramBlock(final float[] logits, final int[] generated,
-                                        final int genCount, final int n, final int nVocab) {
-        if (genCount < n - 1) {
-            return;
-        }
-        // Current suffix: last (n-1) tokens
-        for (int i = 0; i <= genCount - n; i++) {
-            boolean match = true;
-            for (int j = 0; j < n - 1; j++) {
-                if (generated[i + j] != generated[genCount - (n - 1) + j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                int blocked = generated[i + n - 1];
-                if (blocked >= 0 && blocked < nVocab) {
-                    logits[blocked] = Float.NEGATIVE_INFINITY;
-                }
-            }
-        }
-    }
 
     private static int argmax(final float[] a) {
         int best = 0;

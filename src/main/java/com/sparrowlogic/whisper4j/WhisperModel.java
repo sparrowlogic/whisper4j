@@ -295,6 +295,7 @@ public final class WhisperModel implements AutoCloseable {
         List<Segment> segments = new ArrayList<>();
         int segId = 0;
         int[] suppressTokens = this.buildSuppressTokens();
+        int tsBegin = tokenizer.timestampBegin();
 
         for (var speech : speechSegments) {
             if (handle != null && handle.isCancelled()) { break; }
@@ -318,7 +319,7 @@ public final class WhisperModel implements AutoCloseable {
             }
             WhisperDecoder.DecodeResult result = decoder.decodeWithFallback(
                     encoderOutput, prompt, tokenizer.eot(), maxTokens,
-                    suppressTokens, tokenizer.noSpeech(), -1, opts.beamSize());
+                    suppressTokens, tokenizer.noSpeech(), tsBegin, opts.beamSize());
 
             String text = tokenizer.decode(result.tokens()).trim();
             if (!text.isEmpty()) {
@@ -337,33 +338,36 @@ public final class WhisperModel implements AutoCloseable {
         int nFrames = featureExtractor.maxFrames(); // 3000
         int inputStride = nFrames / dims.nAudioCtx(); // 2
         float timePrecision = inputStride * 160.0f / 16000.0f; // 0.02s
-        int chunkSamples = featureExtractor.nSamples();
-        int totalFrames = (int) (audio.length / 160.0f);
         int[] suppressTokens = this.buildSuppressTokens();
-        int tsBegin = opts.withTimestamps() ? tokenizer.timestampBegin() : -1;
+        int tsBegin = tokenizer.timestampBegin();
+
+        // Compute mel spectrogram for entire audio + 30s zero-padding (matching whisper.cpp)
+        float[] padded = new float[audio.length + featureExtractor.nSamples()];
+        System.arraycopy(audio, 0, padded, 0, audio.length);
+        Tensor fullMel = featureExtractor.extract(padded);
+        int totalMelFrames = fullMel.dim(1);
 
         List<Segment> segments = new ArrayList<>();
         int segId = 0;
-        int seekFrame = 0;
+        int seek = 0; // mel frame index
         int[] previousTokens = new int[0];
 
-        while (seekFrame < totalFrames) {
+        while (seek < totalMelFrames) {
             if (handle != null && handle.isCancelled()) { break; }
-            float timeOffset = seekFrame * 160.0f / 16000.0f;
-            int segmentSize = Math.min(nFrames, totalFrames - seekFrame);
+            float timeOffset = seek * 160.0f / 16000.0f;
+            if (timeOffset >= duration) { break; }
+            int segmentSize = Math.min(nFrames, totalMelFrames - seek);
 
-            // Extract mel for this seek position
-            int audioStart = seekFrame * 160;
-            int audioEnd = Math.min(audioStart + chunkSamples, audio.length);
-            float[] chunk = new float[chunkSamples];
-            System.arraycopy(audio, audioStart, chunk, 0, Math.min(audioEnd - audioStart, chunkSamples));
-
-            Tensor features = featureExtractor.extract(chunk);
-            features = featureExtractor.padOrTrim(features);
-            features = features.reshape(1, dims.nMels(), nFrames);
+            // Slice mel window at seek position and pad/trim to nFrames
+            int melEnd = Math.min(seek + nFrames, totalMelFrames);
+            Tensor melSegment = fullMel.sliceLast(seek, melEnd);
+            if (melEnd - seek < nFrames) {
+                melSegment = featureExtractor.padOrTrim(melSegment);
+            }
+            melSegment = melSegment.reshape(1, dims.nMels(), nFrames);
 
             long encStart = System.currentTimeMillis();
-            Tensor encoderOutput = encoder.forward(features);
+            Tensor encoderOutput = encoder.forward(melSegment);
             long encMs = System.currentTimeMillis() - encStart;
 
             // Build prompt with optional previous context
@@ -394,30 +398,53 @@ public final class WhisperModel implements AutoCloseable {
 
             // No-speech check
             if (result.noSpeechProb() > 0.6f && result.avgLogprob() < -1.0f) {
-                seekFrame += segmentSize;
+                seek += segmentSize;
                 continue;
             }
 
-            // Parse timestamp tokens to create sub-segments
-            if (opts.withTimestamps() && tsBegin > 0) {
-                segId = this.parseTimestampSegments(tokens, tsBegin, timeOffset, timePrecision,
-                        result, segments, segId);
-                // Advance seek based on last timestamp
-                int lastTsPos = this.findLastTimestampPos(tokens, tsBegin);
-                if (lastTsPos > 0) {
-                    int advance = lastTsPos * inputStride;
-                    seekFrame += Math.max(advance, inputStride);
-                } else {
-                    seekFrame += segmentSize;
+            // Extract text, create segments, and advance seek
+            int[] textTokens = filterTextTokens(tokens, tsBegin);
+            String text = tokenizer.decode(textTokens).trim();
+
+            // Find consecutive timestamp pairs
+            List<Integer> consecutive = new ArrayList<>();
+            for (int i = 0; i < tokens.length - 1; i++) {
+                if (tokens[i] >= tsBegin && tokens[i + 1] >= tsBegin) {
+                    consecutive.add(i + 1);
                 }
+            }
+
+            if (!consecutive.isEmpty()) {
+                // Has consecutive timestamp pairs — create sub-segments
+                int lastSlice = 0;
+                for (int sliceEnd : consecutive) {
+                    int[] slice = java.util.Arrays.copyOfRange(tokens, lastSlice, sliceEnd);
+                    float start = timeOffset;
+                    float end = timeOffset + 30.0f;
+                    for (int tok : slice) {
+                        if (tok >= tsBegin) { start = timeOffset + (tok - tsBegin) * timePrecision; break; }
+                    }
+                    for (int j = slice.length - 1; j >= 0; j--) {
+                        if (slice[j] >= tsBegin) { end = timeOffset + (slice[j] - tsBegin) * timePrecision; break; }
+                    }
+                    int[] sliceText = filterTextTokens(slice, tsBegin);
+                    String sliceStr = tokenizer.decode(sliceText).trim();
+                    if (!sliceStr.isEmpty()) {
+                        segments.add(new Segment(++segId, start, Math.min(end, duration),
+                                sliceStr, sliceText));
+                    }
+                    lastSlice = sliceEnd;
+                }
+                // Seek to last consecutive timestamp
+                int lastTsValue = tokens[consecutive.getLast()] - tsBegin;
+                seek += Math.max(lastTsValue * inputStride, inputStride);
             } else {
-                // No timestamps — one segment per chunk
-                String text = tokenizer.decode(tokens).trim();
+                // No consecutive timestamps — single segment, advance full chunk
                 if (!text.isEmpty()) {
                     float segEnd = Math.min(timeOffset + segmentSize * 160.0f / 16000.0f, duration);
-                    segments.add(new Segment(++segId, timeOffset, segEnd, text, tokens));
+                    segments.add(new Segment(++segId, timeOffset, segEnd, text, textTokens));
                 }
-                seekFrame += segmentSize;
+                seek += segmentSize;
             }
 
             // Condition on previous text
@@ -429,76 +456,6 @@ public final class WhisperModel implements AutoCloseable {
         return segments.stream();
     }
 
-    /** Parse timestamp tokens into sub-segments within a 30s chunk. */
-    private int parseTimestampSegments(final int[] tokens, final int tsBegin,
-                                       final float timeOffset, final float timePrecision,
-                                       final WhisperDecoder.DecodeResult result,
-                                       final List<Segment> segments, int segId) {
-        // Find consecutive timestamp pairs
-        List<Integer> tsPositions = new ArrayList<>();
-        for (int i = 0; i < tokens.length; i++) {
-            if (tokens[i] >= tsBegin) {
-                tsPositions.add(i);
-            }
-        }
-
-        if (tsPositions.size() < 2) {
-            // No timestamp pairs — treat as single segment
-            int[] textTokens = filterTextTokens(tokens, tsBegin);
-            String text = tokenizer.decode(textTokens).trim();
-            if (!text.isEmpty()) {
-                float start = timeOffset;
-                float end = tsPositions.isEmpty() ? timeOffset + 30.0f
-                        : timeOffset + (tokens[tsPositions.getFirst()] - tsBegin) * timePrecision;
-                segments.add(new Segment(++segId, start, end, text, textTokens));
-            }
-            return segId;
-        }
-
-        // Split at consecutive timestamp pairs (matching Python whisper transcribe.py)
-        int lastSlice = 0;
-        for (int i = 0; i < tsPositions.size() - 1; i++) {
-            if (tsPositions.get(i + 1) == tsPositions.get(i) + 1) {
-                // Consecutive timestamps found — slice up to (not including) the second timestamp
-                int sliceEnd = tsPositions.get(i + 1);
-                int[] slice = new int[sliceEnd - lastSlice];
-                System.arraycopy(tokens, lastSlice, slice, 0, slice.length);
-
-                // Find first and last timestamp tokens in the slice for start/end times
-                float start = timeOffset;
-                float end = timeOffset + 30.0f;
-                for (int j = 0; j < slice.length; j++) {
-                    if (slice[j] >= tsBegin) {
-                        start = timeOffset + (slice[j] - tsBegin) * timePrecision;
-                        break;
-                    }
-                }
-                for (int j = slice.length - 1; j >= 0; j--) {
-                    if (slice[j] >= tsBegin) {
-                        end = timeOffset + (slice[j] - tsBegin) * timePrecision;
-                        break;
-                    }
-                }
-
-                int[] textTokens = filterTextTokens(slice, tsBegin);
-                String text = tokenizer.decode(textTokens).trim();
-                if (!text.isEmpty()) {
-                    segments.add(new Segment(++segId, start, end, text, textTokens));
-                }
-                lastSlice = sliceEnd;
-            }
-        }
-        return segId;
-    }
-
-    private int findLastTimestampPos(final int[] tokens, final int tsBegin) {
-        for (int i = tokens.length - 1; i >= 0; i--) {
-            if (tokens[i] >= tsBegin) {
-                return tokens[i] - tsBegin;
-            }
-        }
-        return -1;
-    }
 
     private static int[] filterTextTokens(final int[] tokens, final int tsBegin) {
         return java.util.Arrays.stream(tokens).filter(t -> t < tsBegin).toArray();
@@ -717,20 +674,22 @@ public final class WhisperModel implements AutoCloseable {
     private static WhisperTokenizer buildTokenizerFromGgml(Map<Integer, String> vocab, ModelDimensions dims) {
         boolean multilingual = dims.nVocab() >= 51865;
         int numLangs = dims.nVocab() - 51765 - (multilingual ? 1 : 0);
-        int dt = numLangs - 98;
+        // Special token base: English-only models start at 50256, multilingual at 50257
+        int base = multilingual ? 50257 : 50256;
         // Inject special tokens at correct positions (whisper.cpp convention)
-        vocab.put(50256, "<|endoftext|>");
-        vocab.put(50257, "<|startoftranscript|>");
+        vocab.put(base, "<|endoftext|>");
+        vocab.put(base + 1, "<|startoftranscript|>");
         String[] langs = {"en","zh","de","es","ru","ko","fr","ja","pt","tr","pl","ca","nl","ar","sv","it","id","hi","fi","vi","he","uk","el","ms","cs","ro","da","hu","ta","no","th","ur","hr","bg","lt","la","mi","ml","cy","sk","te","fa","lv","bn","sr","az","sl","kn","et","mk","br","eu","is","hy","ne","mn","bs","kk","sq","sw","gl","mr","pa","si","km","sn","yo","so","af","oc","ka","be","tg","sd","gu","am","yi","lo","uz","fo","ht","ps","tk","nn","mt","sa","lb","my","bo","tl","mg","as","tt","haw","ln","ha","ba","jw","su","yue"};
         for (int i = 0; i < Math.min(langs.length, numLangs); i++) {
-            vocab.put(50258 + i, "<|" + langs[i] + "|>");
+            vocab.put(base + 2 + i, "<|" + langs[i] + "|>");
         }
-        vocab.put(50357 + dt, "<|translate|>");
-        vocab.put(50358 + dt, "<|transcribe|>");
-        vocab.put(50359 + dt, "<|startoflm|>");
-        vocab.put(50360 + dt, "<|startofprev|>");
-        vocab.put(50361 + dt, "<|nospeech|>");
-        vocab.put(50362 + dt, "<|notimestamps|>");
+        int afterLangs = base + 2 + numLangs;
+        vocab.put(afterLangs, "<|translate|>");
+        vocab.put(afterLangs + 1, "<|transcribe|>");
+        vocab.put(afterLangs + 2, "<|startoflm|>");
+        vocab.put(afterLangs + 3, "<|startofprev|>");
+        vocab.put(afterLangs + 4, "<|nospeech|>");
+        vocab.put(afterLangs + 5, "<|notimestamps|>");
         return buildTokenizerFromVocab(vocab, dims);
     }
 
@@ -763,24 +722,24 @@ public final class WhisperModel implements AutoCloseable {
 
     private static WhisperTokenizer buildDefaultTokenizer(ModelDimensions dims) {
         boolean multilingual = dims.nVocab() >= 51865;
-        // whisper.cpp: base IDs assume 98 languages, then adjusts by dt = numLangs - 98
         int numLangs = dims.nVocab() - 51765 - (multilingual ? 1 : 0);
-        int dt = numLangs - 98;
-        int eot = 50256;
-        int sot = 50257;
-        int translate  = 50357 + dt;
-        int transcribe = 50358 + dt;
-        int solm       = 50359 + dt;
-        int prev       = 50360 + dt;
-        int nospeech   = 50361 + dt;
-        int notimestamps = 50362 + dt;
+        int base = multilingual ? 50257 : 50256;
+        int eot = base;
+        int sot = base + 1;
+        int afterLangs = base + 2 + numLangs;
+        int translate  = afterLangs;
+        int transcribe = afterLangs + 1;
+        int solm       = afterLangs + 2;
+        int prev       = afterLangs + 3;
+        int nospeech   = afterLangs + 4;
+        int notimestamps = afterLangs + 5;
 
         String[] langs = {"en","zh","de","es","ru","ko","fr","ja","pt","tr","pl","ca","nl","ar","sv","it","id","hi","fi","vi","he","uk","el","ms","cs","ro","da","hu","ta","no","th","ur","hr","bg","lt","la","mi","ml","cy","sk","te","fa","lv","bn","sr","az","sl","kn","et","mk","br","eu","is","hy","ne","mn","bs","kk","sq","sw","gl","mr","pa","si","km","sn","yo","so","af","oc","ka","be","tg","sd","gu","am","yi","lo","uz","fo","ht","ps","tk","nn","mt","sa","lb","my","bo","tl","mg","as","tt","haw","ln","ha","ba","jw","su","yue"};
         StringBuilder json = new StringBuilder("{\"model\":{\"vocab\":{},\"merges\":[]},\"added_tokens\":[");
         json.append("{\"id\":").append(eot).append(",\"content\":\"<|endoftext|>\"},");
         json.append("{\"id\":").append(sot).append(",\"content\":\"<|startoftranscript|>\"},");
         for (int i = 0; i < Math.min(langs.length, numLangs); i++) {
-            json.append("{\"id\":").append(50258 + i).append(",\"content\":\"<|").append(langs[i]).append("|>\"},");
+            json.append("{\"id\":").append(base + 2 + i).append(",\"content\":\"<|").append(langs[i]).append("|>\"},");
         }
         json.append("{\"id\":").append(translate).append(",\"content\":\"<|translate|>\"},");
         json.append("{\"id\":").append(transcribe).append(",\"content\":\"<|transcribe|>\"},");

@@ -34,7 +34,7 @@ public final class WhisperCli {
         }
 
         final var opts = new WhisperModel.TranscriptionOptions(
-                "en", "transcribe", beam, false, false, false);
+                "en", "transcribe", beam, true, false, false);
 
         final long loadStart = System.currentTimeMillis();
         final WhisperModel model = WhisperModel.load(modelPath);

@@ -77,10 +77,18 @@ public final class FeatureExtractor {
             input = padded;
         }
 
-        // Zero-pad by nFft/2 on each side (matching whisper's STFT)
+        // Reflect-pad by nFft/2 on each side (matching torch.stft center=True, pad_mode='reflect')
         int pad = this.nFft / 2;
         float[] padded = new float[input.length + 2 * pad];
         System.arraycopy(input, 0, padded, pad, input.length);
+        // Reflect left: padded[pad-1-i] = input[i+1] for i in [0, pad)
+        for (int i = 0; i < pad; i++) {
+            padded[pad - 1 - i] = input[Math.min(i + 1, input.length - 1)];
+        }
+        // Reflect right: padded[pad+len+i] = input[len-2-i] for i in [0, pad)
+        for (int i = 0; i < pad; i++) {
+            padded[pad + input.length + i] = input[Math.max(input.length - 2 - i, 0)];
+        }
 
         // STFT
         float[] window = hannWindow(this.nFft);

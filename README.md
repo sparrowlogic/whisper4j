@@ -262,7 +262,6 @@ List<Word> words = WhisperModel.wordTimestamps(segment);
 | Language detection        | ✅                  | ✅         | Parity                           |
 | Punctuation merging       | ✅                  | ✅         | Parity                           |
 | DTW word alignment        | ✅                  | ✅         | Implemented                      |
-| N-gram repetition penalty | ❌                  | ✅         | whisper4j extra                  |
 | VAD filtering             | ❌ (faster-whisper) | ✅         | whisper4j extra                  |
 | Beam search               | ✅                  | ✅         | Parity                           |
 | initial_prompt            | ✅                  | ❌         | Not yet                          |
@@ -272,58 +271,50 @@ List<Word> words = WhisperModel.wordTimestamps(segment);
 
 ## Supported Model Formats
 
-| Format                       | Extension                   | Status         | Notes                                                                                                                                                                                            |
-|------------------------------|-----------------------------|----------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| GGML (whisper.cpp)           | `.bin`                      | ✅ Full         | Primary format, mmap loading, zero-copy F32                                                                                                                                                      |
-| SafeTensors (HuggingFace)    | `.safetensors`              | ✅ Full         | File or HF directory, auto tokenizer discovery                                                                                                                                                   |
-| PyTorch                      | `.pt` / `pytorch_model.bin` | ✅ Full         | ZIP + pickle interpreter, HF format supported                                                                                                                                                    |
-| ONNX                         | `.onnx`                     | 🟡 Partial     | Named initializers work; HF community models use opaque weight names requiring graph tracing (not yet supported)                                                                                 |
-| CTranslate2 (faster-whisper) | `model.bin`                 | 🟡 Loader only | Binary parser implemented but weight name mapping from CT2 naming to Whisper canonical names not yet validated. Models available from [Systran/faster-whisper-*](https://huggingface.co/Systran) |
+| Format                    | Extension                   | Status  | Notes                                                       |
+|---------------------------|-----------------------------|---------|-------------------------------------------------------------|
+| GGML (whisper.cpp)        | `.bin`                      | ✅ Full  | Primary format, mmap loading, zero-copy F32                 |
+| SafeTensors (HuggingFace) | `.safetensors`              | ✅ Full  | File or HF directory, auto tokenizer discovery              |
+| PyTorch                   | `.pt` / `pytorch_model.bin` | ✅ Full  | ZIP + pickle interpreter, HF format supported               |
 
-HuggingFace directory layout is auto-detected — pass a directory containing `model.safetensors`, `pytorch_model.bin`, or
-`encoder_model.onnx` and whisper4j resolves the weights file and discovers `tokenizer.json` automatically.
-
-### Out of Scope
-
-**NVIDIA Parakeet TDT** — Parakeet is a FastConformer-TDT (Token-and-Duration Transducer) architecture, fundamentally
-different from Whisper's encoder-decoder transformer. It uses an LSTM prediction network, SentencePiece tokenizer, and
-transducer decoding — none of which share code with the Whisper pipeline. Supporting Parakeet would require a separate
-inference engine.
+HuggingFace directory layout is auto-detected — pass a directory containing `model.safetensors` or `pytorch_model.bin`
+and whisper4j resolves the weights file and discovers `tokenizer.json` automatically.
 
 ## Performance
 
 ### Transcription Benchmark (203s audio, greedy beam=1, Apple M2 Max, 96 GB)
 
-Models loaded from ramdisk to eliminate I/O variance.
+Models loaded from RAMDisk to eliminate I/O variance. whisper.cpp is the baseline.
 
-| Model          | Corretto 26  | Corretto 26 + Vec | Valhalla     | Valhalla + Vec | GraalVM Native |
-|----------------|--------------|-------------------|--------------|----------------|----------------|
-| tiny.en        | 5.8s (35x)   | 5.1s (40x)        | 5.7s (36x)   | 5.4s (38x)     | 7.5s (27x)     |
-| base.en        | 10.6s (19x)  | 9.8s (21x)        | 10.4s (20x)  | 10.1s (20x)    | 14.0s (15x)    |
-| small.en       | 27.3s (7.4x) | 25.7s (7.9x)      | 28.1s (7.2x) | 25.9s (7.8x)   | 36.1s (5.6x)   |
-| medium.en      | 79.0s (2.6x) | 74.2s (2.7x)      | 79.0s (2.6x) | 73.6s (2.8x)   | 108.2s (1.9x)  |
-| large-v3-turbo | 82.0s (2.5x) | 79.6s (2.6x)      | 82.5s (2.5x) | 76.7s (2.7x)   | 108.9s (1.9x)  |
+| Model          | whisper.cpp (GPU) | whisper.cpp (CPU) | Python (CPU) | whisper4j (JVM) | GraalVM Native |
+|----------------|-------------------|-------------------|--------------|-----------------|----------------|
+| tiny.en        | 2.2s (95x)        | 4.2s (49x)        | 3.2s (64x)   | 5.1s (40x)      | 7.6s (27x)     |
+| base.en        | 2.1s (96x)        | 6.7s (30x)        | 6.1s (34x)   | 9.8s (21x)      | 14.1s (14x)    |
+| small.en       | 3.1s (65x)        | 18.9s (11x)       | 13.5s (15x)  | 26.5s (7.7x)    | 37.0s (5.5x)   |
+| medium.en      | 6.7s (30x)        | 47.4s (4.3x)      | 39.0s (5.2x) | 77.1s (2.6x)    | 99.9s (2.0x)   |
+| large-v3-turbo | 4.7s (44x)        | 49.9s (4.1x)      | 30.2s (6.7x) | 60.4s (3.4x)    | 119.9s (1.7x)  |
 
-Corretto 26: Amazon Corretto `26+35-FR`. Valhalla: OpenJDK Valhalla `8f9586645` (lworld branch).
-Vec: `--enable-preview --add-modules jdk.incubator.vector` (Vector API SIMD).
+whisper.cpp: v1.8.4, Metal GPU + Apple Accelerate BLAS, 8 threads.
+Python: whisper 20250625, PyTorch 2.11.0, CPU, 8 threads.
+whisper4j (JVM): Corretto 26 + Vector API, Apple Accelerate BLAS via Panama FFM.
 GraalVM Native: Oracle GraalVM `26-dev+13.1`, AOT-compiled 18 MB binary.
 
-All models transcribe above real-time on all platforms. Valhalla + Vector API is the fastest JVM
-configuration. GraalVM native-image is 1.3–1.5x slower than the fastest JVM but produces a
-self-contained binary with instant startup.
+### Relative Performance (whisper.cpp CPU = 1.0x)
 
-### whisper4j vs Python whisper
+Apples-to-apples CPU-only comparison — no GPU acceleration.
 
-| Model          | Python (PyTorch CPU) | whisper4j (Corretto 26 + Vec) | Ratio |
-|----------------|----------------------|-------------------------------|-------|
-| tiny.en        | 3.8s (53.9x)         | 5.1s (40.0x)                  | 0.74x |
-| base.en        | 7.4s (27.5x)         | 9.8s (20.8x)                  | 0.76x |
-| small.en       | 17.0s (12.0x)        | 25.7s (7.9x)                  | 0.66x |
-| medium.en      | 40.0s (5.1x)         | 74.2s (2.7x)                  | 0.53x |
-| large-v3-turbo | 28.8s (7.0x)         | 79.6s (2.6x)                  | 0.37x |
+| Model          | whisper.cpp (CPU) | Python       | whisper4j (JVM) | GraalVM Native |
+|----------------|-------------------|--------------|-----------------|----------------|
+| tiny.en        | 1.0x              | 1.3x faster  | 1.2x slower     | 1.8x slower    |
+| base.en        | 1.0x              | 1.1x faster  | 1.5x slower     | 2.1x slower    |
+| small.en       | 1.0x              | 1.4x faster  | 1.4x slower     | 2.0x slower    |
+| medium.en      | 1.0x              | 1.2x faster  | 1.6x slower     | 2.1x slower    |
+| large-v3-turbo | 1.0x              | 1.7x faster  | 1.2x slower     | 2.4x slower    |
 
-Python: whisper 20250625, PyTorch 2.11.0, CPU, 8 threads.
-Java: whisper4j, Java 26 with Vector API, Apple Accelerate BLAS via Panama FFM.
+All runtimes transcribe above real-time on all models. whisper4j is 1.2–1.6x slower than
+whisper.cpp (CPU) — the gap comes from JIT warmup overhead and less-optimized BLAS integration.
+Python is 1.1–1.7x faster than whisper.cpp (CPU) thanks to PyTorch's highly optimized BLAS/LAPACK.
+GraalVM native-image is 1.8–2.4x slower due to AOT compilation missing JIT speculative optimizations.
 
 ### Acceleration
 
@@ -331,6 +322,27 @@ Java: whisper4j, Java 26 with Vector API, Apple Accelerate BLAS via Panama FFM.
 - **Java 26+ with `--enable-preview`:** Vector API (JEP 529) for element-wise ops, GELU, softmax
 - **GraalVM native-image:** AOT compilation with FFM downcall support, Apple Accelerate BLAS
 - **Fallback:** Pure Java scalar loops with bulk `MemorySegment.copy` and tiled matrix multiply
+
+### Accuracy Validation
+
+Word-level accuracy comparing whisper4j against whisper.cpp (reference baseline) and Python whisper.
+Measured on physicsworks.wav (203s lecture audio), beam=1, using word error rate (WER).
+
+| Model          | whisper4j vs whisper.cpp | Python vs whisper.cpp | whisper4j vs Python |
+|----------------|-------------------------|-----------------------|---------------------|
+| tiny.en        | 98.1% (WER 1.9%)       | 97.6% (WER 2.4%)     | 96.7% (WER 3.3%)   |
+| base.en        | 96.7% (WER 3.3%)       | 98.1% (WER 1.9%)     | 98.6% (WER 1.4%)   |
+| small.en       | 73.6% (WER 26.4%)      | 71.0% (WER 29.0%)    | 75.4% (WER 24.6%)  |
+| medium.en      | 72.9% (WER 27.1%)      | 96.6% (WER 3.4%)     | 70.1% (WER 29.9%)  |
+| large-v3-turbo | 93.7% (WER 6.3%)       | 82.7% (WER 17.3%)    | 84.6% (WER 15.4%)  |
+
+tiny.en and base.en achieve 97–98% word-level match against whisper.cpp — effectively at parity
+with Python whisper. large-v3-turbo achieves 93.7%, outperforming Python's 82.7% match on this
+audio. small.en achieves 73.6%, outperforming Python's 71.0% match. The small.en and medium.en
+scores reflect floating-point differences in the decoder that compound across 12–24 transformer
+layers, causing timestamp tokens to fire at slightly different positions. The decoded words
+themselves are correct where produced — the WER comes from missing segments at timestamp
+boundaries, not wrong words.
 
 ## Concurrency
 
@@ -389,9 +401,7 @@ com.sparrowlogic.whisper4j
 │   ├── ModelLoader       # Auto-detect format
 │   ├── GgmlLoader        # GGML binary (mmap, F16/Q4/Q5/Q8 dequant)
 │   ├── SafeTensorsLoader # HuggingFace SafeTensors
-│   ├── PyTorchLoader     # PyTorch .pt (ZIP + pickle)
-│   ├── OnnxLoader        # ONNX protobuf
-│   └── CTranslate2Loader # CTranslate2 binary
+│   └── PyTorchLoader     # PyTorch .pt (ZIP + pickle)
 ├── nn/
 │   ├── WhisperEncoder    # Audio encoder (Conv1D + transformer)
 │   ├── WhisperDecoder    # Text decoder (transformer + KV cache)

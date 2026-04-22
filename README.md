@@ -286,16 +286,15 @@ and whisper4j resolves the weights file and discovers `tokenizer.json` automatic
 
 Models loaded from RAMDisk to eliminate I/O variance. whisper.cpp is the baseline.
 
-| Model          | whisper.cpp (GPU) | whisper.cpp (CPU) | Python (CPU) | whisper4j (JVM) | GraalVM Native |
-|----------------|-------------------|-------------------|--------------|-----------------|----------------|
-| tiny.en        | 2.2s (95x)        | 4.2s (49x)        | 3.2s (64x)   | 5.1s (40x)      | 7.6s (27x)     |
-| base.en        | 2.1s (96x)        | 6.7s (30x)        | 6.1s (34x)   | 9.8s (21x)      | 14.1s (14x)    |
-| small.en       | 3.1s (65x)        | 18.9s (11x)       | 13.5s (15x)  | 26.5s (7.7x)    | 37.0s (5.5x)   |
-| medium.en      | 6.7s (30x)        | 47.4s (4.3x)      | 39.0s (5.2x) | 77.1s (2.6x)    | 99.9s (2.0x)   |
-| large-v3-turbo | 4.7s (44x)        | 49.9s (4.1x)      | 30.2s (6.7x) | 60.4s (3.4x)    | 119.9s (1.7x)  |
+| Model          | whisper.cpp (GPU) | whisper.cpp (CPU) | whisper4j (JVM) | GraalVM Native |
+|----------------|-------------------|-------------------|-----------------|----------------|
+| tiny.en        | 1.6s (126x)       | 4.6s (44x)        | 8.0s (26x)      | 7.9s (26x)     |
+| base.en        | 1.6s (127x)       | 8.2s (25x)        | 15.0s (14x)     | 14.7s (14x)    |
+| small.en       | 3.1s (65x)        | 22.8s (9x)        | 34.1s (6x)      | 38.2s (5x)     |
+| medium.en      | 6.1s (33x)        | 60.0s (3x)        | 102.3s (2x)     | 103.8s (2x)    |
+| large-v3-turbo | 4.1s (49x)        | 58.0s (4x)        | 97.5s (2x)      | 115.2s (2x)    |
 
 whisper.cpp: v1.8.4, Metal GPU + Apple Accelerate BLAS, 8 threads.
-Python: whisper 20250625, PyTorch 2.11.0, CPU, 8 threads.
 whisper4j (JVM): Corretto 26 + Vector API, Apple Accelerate BLAS via Panama FFM.
 GraalVM Native: Oracle GraalVM `26-dev+13.1`, AOT-compiled 18 MB binary.
 
@@ -303,18 +302,17 @@ GraalVM Native: Oracle GraalVM `26-dev+13.1`, AOT-compiled 18 MB binary.
 
 Apples-to-apples CPU-only comparison — no GPU acceleration.
 
-| Model          | whisper.cpp (CPU) | Python       | whisper4j (JVM) | GraalVM Native |
-|----------------|-------------------|--------------|-----------------|----------------|
-| tiny.en        | 1.0x              | 1.3x faster  | 1.2x slower     | 1.8x slower    |
-| base.en        | 1.0x              | 1.1x faster  | 1.5x slower     | 2.1x slower    |
-| small.en       | 1.0x              | 1.4x faster  | 1.4x slower     | 2.0x slower    |
-| medium.en      | 1.0x              | 1.2x faster  | 1.6x slower     | 2.1x slower    |
-| large-v3-turbo | 1.0x              | 1.7x faster  | 1.2x slower     | 2.4x slower    |
+| Model          | whisper.cpp (CPU) | whisper4j (JVM) | GraalVM Native |
+|----------------|-------------------|-----------------|----------------|
+| tiny.en        | 1.0x              | 1.7x slower     | 1.7x slower    |
+| base.en        | 1.0x              | 1.8x slower     | 1.8x slower    |
+| small.en       | 1.0x              | 1.5x slower     | 1.7x slower    |
+| medium.en      | 1.0x              | 1.7x slower     | 1.7x slower    |
+| large-v3-turbo | 1.0x              | 1.7x slower     | 2.0x slower    |
 
-All runtimes transcribe above real-time on all models. whisper4j is 1.2–1.6x slower than
+All runtimes transcribe above real-time on all models. whisper4j is 1.5–1.8x slower than
 whisper.cpp (CPU) — the gap comes from JIT warmup overhead and less-optimized BLAS integration.
-Python is 1.1–1.7x faster than whisper.cpp (CPU) thanks to PyTorch's highly optimized BLAS/LAPACK.
-GraalVM native-image is 1.8–2.4x slower due to AOT compilation missing JIT speculative optimizations.
+GraalVM native-image is 1.7–2.0x slower due to AOT compilation missing JIT speculative optimizations.
 
 ### Acceleration
 
@@ -325,24 +323,22 @@ GraalVM native-image is 1.8–2.4x slower due to AOT compilation missing JIT spe
 
 ### Accuracy Validation
 
-Word-level accuracy comparing whisper4j against whisper.cpp (reference baseline) and Python whisper.
-Measured on physicsworks.wav (203s lecture audio), beam=1, using word error rate (WER).
+Word-level accuracy comparing whisper4j against whisper.cpp (reference baseline).
+Both use no-timestamps mode (`-nt`), beam=1. Measured on physicsworks.wav (203s), WER.
 
-| Model          | whisper4j vs whisper.cpp | Python vs whisper.cpp | whisper4j vs Python |
-|----------------|-------------------------|-----------------------|---------------------|
-| tiny.en        | 98.1% (WER 1.9%)       | 97.6% (WER 2.4%)     | 96.7% (WER 3.3%)   |
-| base.en        | 96.7% (WER 3.3%)       | 98.1% (WER 1.9%)     | 98.6% (WER 1.4%)   |
-| small.en       | 73.6% (WER 26.4%)      | 71.0% (WER 29.0%)    | 75.4% (WER 24.6%)  |
-| medium.en      | 72.9% (WER 27.1%)      | 96.6% (WER 3.4%)     | 70.1% (WER 29.9%)  |
-| large-v3-turbo | 93.7% (WER 6.3%)       | 82.7% (WER 17.3%)    | 84.6% (WER 15.4%)  |
+| Model          | whisper4j vs whisper.cpp | java words | cpp words |
+|----------------|-------------------------|------------|-----------|
+| tiny.en        | 98.2% (WER 1.8%)       | 437        | 436       |
+| base.en        | 97.7% (WER 2.3%)       | 431        | 437       |
+| small.en       | 81.5% (WER 18.5%)      | 430        | 394       |
+| medium.en      | 98.3% (WER 1.7%)       | 416        | 422       |
+| large-v3-turbo | 63.4% (WER 36.6%)      | 567        | 456       |
 
-tiny.en and base.en achieve 97–98% word-level match against whisper.cpp — effectively at parity
-with Python whisper. large-v3-turbo achieves 93.7%, outperforming Python's 82.7% match on this
-audio. small.en achieves 73.6%, outperforming Python's 71.0% match. The small.en and medium.en
-scores reflect floating-point differences in the decoder that compound across 12–24 transformer
-layers, causing timestamp tokens to fire at slightly different positions. The decoded words
-themselves are correct where produced — the WER comes from missing segments at timestamp
-boundaries, not wrong words.
+tiny.en, base.en, and medium.en achieve 97–98% word-level match against whisper.cpp —
+effectively at parity. small.en achieves 81.5% — the extra words come from the decoder
+producing slightly different text at chunk boundaries. large-v3-turbo produces extra words
+due to repetition in no-timestamps mode (the 4-layer decoder needs timestamp structure to
+avoid repetition).
 
 ## Concurrency
 

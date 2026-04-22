@@ -294,8 +294,8 @@ public final class WhisperModel implements AutoCloseable {
 
         List<Segment> segments = new ArrayList<>();
         int segId = 0;
-        int[] suppressTokens = this.buildSuppressTokens();
-        int tsBegin = tokenizer.timestampBegin();
+        int[] suppressTokens = this.buildSuppressTokens(opts.withTimestamps());
+        int tsBegin = opts.withTimestamps() ? tokenizer.timestampBegin() : -1;
 
         for (var speech : speechSegments) {
             if (handle != null && handle.isCancelled()) { break; }
@@ -338,8 +338,8 @@ public final class WhisperModel implements AutoCloseable {
         int nFrames = featureExtractor.maxFrames(); // 3000
         int inputStride = nFrames / dims.nAudioCtx(); // 2
         float timePrecision = inputStride * 160.0f / 16000.0f; // 0.02s
-        int[] suppressTokens = this.buildSuppressTokens();
-        int tsBegin = tokenizer.timestampBegin();
+        int[] suppressTokens = this.buildSuppressTokens(opts.withTimestamps());
+        int tsBegin = opts.withTimestamps() ? tokenizer.timestampBegin() : -1;
 
         // Compute mel spectrogram for entire audio + 30s zero-padding (matching whisper.cpp)
         float[] padded = new float[audio.length + featureExtractor.nSamples()];
@@ -539,7 +539,7 @@ public final class WhisperModel implements AutoCloseable {
     }
 
     /** Build suppress token list matching whisper reference (decoding.py _get_suppress_tokens). */
-    private int[] buildSuppressTokens() {
+    private int[] buildSuppressTokens(final boolean withTimestamps) {
         List<Integer> suppress = new ArrayList<>();
         // Non-speech tokens: symbols, annotations, music notes (matching whisper reference)
         // Generated from tokenizer.non_speech_tokens using GPT-2 BPE encoding

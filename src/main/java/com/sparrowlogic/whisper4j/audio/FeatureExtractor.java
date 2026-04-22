@@ -72,12 +72,14 @@ public final class FeatureExtractor {
                         this.samplingRate, this.nMels));
         // pad to at least nFft
         if (input.length < this.nFft) {
-            float[] padded = new float[this.nFft];
-            System.arraycopy(input, 0, padded, 0, input.length);
-            input = padded;
+            float[] tmp = new float[this.nFft];
+            System.arraycopy(input, 0, tmp, 0, input.length);
+            input = tmp;
         }
 
-        // Reflect-pad by nFft/2 on each side (matching torch.stft center=True, pad_mode='reflect')
+        // Padding matching whisper.cpp log_mel_spectrogram():
+        // [reflect_left(200) | audio | zeros_right(200)]
+        // whisper.cpp only reflects on the left; right side stays zero.
         int pad = this.nFft / 2;
         float[] padded = new float[input.length + 2 * pad];
         System.arraycopy(input, 0, padded, pad, input.length);
@@ -85,10 +87,7 @@ public final class FeatureExtractor {
         for (int i = 0; i < pad; i++) {
             padded[pad - 1 - i] = input[Math.min(i + 1, input.length - 1)];
         }
-        // Reflect right: padded[pad+len+i] = input[len-2-i] for i in [0, pad)
-        for (int i = 0; i < pad; i++) {
-            padded[pad + input.length + i] = input[Math.max(input.length - 2 - i, 0)];
-        }
+        // Right side: zeros (already zero from array init) — matching whisper.cpp
 
         // STFT
         float[] window = hannWindow(this.nFft);
@@ -117,9 +116,10 @@ public final class FeatureExtractor {
 
         for (int m = 0; m < this.nMels; m++) {
             for (int t = 0; t < nFrames; t++) {
-                float sum = 0;
+                // Double precision accumulation matching whisper.cpp
+                double sum = 0.0;
                 for (int f = 0; f < fftBins; f++) {
-                    sum += this.melFilters[m][f] * magnitudes[f][t];
+                    sum += (double) this.melFilters[m][f] * magnitudes[f][t];
                 }
                 float val = (float) Math.log10(Math.max(sum, 1e-10));
                 logSpec[m * nFrames + t] = val;
@@ -220,117 +220,123 @@ public final class FeatureExtractor {
 
     /** Compute real FFT: returns (re, im) for bins 0..n/2. Radix-2 FFT or Bluestein for non-power-of-2. */
     @SuppressWarnings("checkstyle:ModifiedControlVariable")
-    static void fft(final float[] re, final float[] im) {
-        int n = re.length;
-        if ((n & (n - 1)) == 0) {
-            fftInPlace(re, im);
-        } else {
-            bluesteinFft(re, im, n);
-        }
-    }
+    /** Precomputed sin/cos table loaded from binary resource for bit-parity with whisper.cpp's sinf/cosf. */
+    private static final int SIN_COS_N_COUNT = 400;
+    private static final float[] SIN_TABLE;
+    private static final float[] COS_TABLE;
 
-    /** Bluestein's algorithm: converts arbitrary-size DFT to power-of-2 FFT via convolution. */
-    private static void bluesteinFft(final float[] re, final float[] im, final int n) {
-        int m = Integer.highestOneBit(2 * n - 1) << 1; // next power of 2 >= 2n-1
-
-        // Chirp: w[k] = exp(-i*pi*k^2/n)
-        float[] chirpRe = new float[n];
-        float[] chirpIm = new float[n];
-        for (int k = 0; k < n; k++) {
-            double angle = -Math.PI * ((long) k * k % (2L * n)) / n;
-            chirpRe[k] = (float) Math.cos(angle);
-            chirpIm[k] = (float) Math.sin(angle);
-        }
-
-        // a[k] = x[k] * conj(chirp[k]), zero-padded to m
-        float[] aRe = new float[m];
-        float[] aIm = new float[m];
-        for (int k = 0; k < n; k++) {
-            aRe[k] = re[k] * chirpRe[k] + im[k] * chirpIm[k];
-            aIm[k] = im[k] * chirpRe[k] - re[k] * chirpIm[k];
-        }
-
-        // b[k] = chirp[k] for k=0..n-1, chirp[n-k] for k=m-n+1..m-1
-        float[] bRe = new float[m];
-        float[] bIm = new float[m];
-        bRe[0] = chirpRe[0];
-        bIm[0] = chirpIm[0];
-        for (int k = 1; k < n; k++) {
-            bRe[k] = bRe[m - k] = chirpRe[k];
-            bIm[k] = bIm[m - k] = chirpIm[k];
-        }
-
-        // Convolve via FFT: FFT(a), FFT(b), multiply, IFFT
-        fftInPlace(aRe, aIm);
-        fftInPlace(bRe, bIm);
-        for (int k = 0; k < m; k++) {
-            float tr = aRe[k] * bRe[k] - aIm[k] * bIm[k];
-            float ti = aRe[k] * bIm[k] + aIm[k] * bRe[k];
-            aRe[k] = tr;
-            aIm[k] = ti;
-        }
-        // IFFT = conj(FFT(conj(x)))/m
-        for (int k = 0; k < m; k++) { aIm[k] = -aIm[k]; }
-        fftInPlace(aRe, aIm);
-        float invM = 1.0f / m;
-        for (int k = 0; k < m; k++) { aRe[k] *= invM; aIm[k] *= -invM; }
-
-        // Result: X[k] = conj(chirp[k]) * conv[k]
-        for (int k = 0; k < n; k++) {
-            re[k] = aRe[k] * chirpRe[k] + aIm[k] * chirpIm[k];
-            im[k] = aIm[k] * chirpRe[k] - aRe[k] * chirpIm[k];
-        }
-    }
-
-    @SuppressWarnings({"checkstyle:ModifiedControlVariable", "checkstyle:NestedForDepth"})
-    private static void fftInPlace(final float[] re, final float[] im) {
-        int n = re.length;
-        // bit-reversal permutation
-        for (int i = 1, j = 0; i < n; i++) {
-            int bit = n >> 1;
-            while ((j & bit) != 0) {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
-            if (i < j) {
-                float tmp = re[i];
-                re[i] = re[j];
-                re[j] = tmp;
-                tmp = im[i];
-                im[i] = im[j];
-                im[j] = tmp;
-            }
-        }
-        // butterfly
-        for (int len = 2; len <= n; len <<= 1) {
-            double angle = -2.0 * Math.PI / len;
-            float wRe = (float) Math.cos(angle);
-            float wIm = (float) Math.sin(angle);
-            for (int i = 0; i < n; i += len) {
-                float curRe = 1;
-                float curIm = 0;
-                for (int j = 0; j < len / 2; j++) {
-                    float uRe = re[i + j];
-                    float uIm = im[i + j];
-                    float vRe = re[i + j + len / 2] * curRe - im[i + j + len / 2] * curIm;
-                    float vIm = re[i + j + len / 2] * curIm + im[i + j + len / 2] * curRe;
-                    re[i + j] = uRe + vRe;
-                    im[i + j] = uIm + vIm;
-                    re[i + j + len / 2] = uRe - vRe;
-                    im[i + j + len / 2] = uIm - vIm;
-                    float newCurRe = curRe * wRe - curIm * wIm;
-                    curIm = curRe * wIm + curIm * wRe;
-                    curRe = newCurRe;
+    static {
+        SIN_TABLE = new float[SIN_COS_N_COUNT];
+        COS_TABLE = new float[SIN_COS_N_COUNT];
+        try (var is = FeatureExtractor.class.getResourceAsStream("/data/fft_sincos_400.bin")) {
+            if (is != null) {
+                byte[] data = is.readAllBytes();
+                var buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                for (int i = 0; i < SIN_COS_N_COUNT; i++) {
+                    SIN_TABLE[i] = buf.getFloat();
+                    COS_TABLE[i] = buf.getFloat();
+                }
+            } else {
+                // Fallback: compute (won't be bit-identical to whisper.cpp)
+                for (int i = 0; i < SIN_COS_N_COUNT; i++) {
+                    double theta = (2.0 * Math.PI * i) / SIN_COS_N_COUNT;
+                    SIN_TABLE[i] = (float) Math.sin(theta);
+                    COS_TABLE[i] = (float) Math.cos(theta);
                 }
             }
+        } catch (java.io.IOException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /**
+     * FFT matching whisper.cpp's fft() exactly: recursive Cooley-Tukey with DFT fallback for odd N.
+     * Uses the same precomputed sin/cos table for bit-parity.
+     * Input: re[0..N-1] (real), im ignored (assumed zero for initial call).
+     * Output: re[0..N-1] = real parts, im[0..N-1] = imaginary parts.
+     */
+    static void fft(final float[] re, final float[] im) {
+        int n = re.length;
+        // whisper.cpp's fft uses interleaved complex output and in-place workspace.
+        // We replicate its exact algorithm using a flat float[] workspace.
+        float[] in = new float[n * 2]; // real input padded for workspace
+        System.arraycopy(re, 0, in, 0, n);
+        float[] out = new float[n * 2 * 2 * 2]; // workspace matching whisper.cpp
+        fftCpp(in, n, out);
+        for (int i = 0; i < n; i++) {
+            re[i] = out[2 * i];
+            im[i] = out[2 * i + 1];
+        }
+    }
+
+    /** Exact port of whisper.cpp's fft(float* in, int N, float* out). */
+    private static void fftCpp(final float[] in, final int n, final float[] out) {
+        if (n == 1) {
+            out[0] = in[0];
+            out[1] = 0;
+            return;
+        }
+        int halfN = n / 2;
+        if (n - halfN * 2 == 1) {
+            // Odd N: fall back to DFT
+            dftCpp(in, n, out);
+            return;
+        }
+        // Split even/odd — whisper.cpp uses in+N as workspace for even
+        float[] even = new float[halfN * 2]; // workspace
+        for (int i = 0; i < halfN; i++) {
+            even[i] = in[2 * i];
+        }
+        float[] evenFft = new float[halfN * 2 * 2 * 2];
+        fftCpp(even, halfN, evenFft);
+
+        float[] odd = new float[halfN * 2];
+        for (int i = 0; i < halfN; i++) {
+            odd[i] = in[2 * i + 1];
+        }
+        float[] oddFft = new float[halfN * 2 * 2 * 2];
+        fftCpp(odd, halfN, oddFft);
+
+        int step = SIN_COS_N_COUNT / n;
+        for (int k = 0; k < halfN; k++) {
+            int idx = k * step;
+            float cosVal = COS_TABLE[idx];
+            float sinVal = -SIN_TABLE[idx];
+
+            float reOdd = oddFft[2 * k];
+            float imOdd = oddFft[2 * k + 1];
+
+            out[2 * k] = evenFft[2 * k] + cosVal * reOdd - sinVal * imOdd;
+            out[2 * k + 1] = evenFft[2 * k + 1] + cosVal * imOdd + sinVal * reOdd;
+
+            out[2 * (k + halfN)] = evenFft[2 * k] - cosVal * reOdd + sinVal * imOdd;
+            out[2 * (k + halfN) + 1] = evenFft[2 * k + 1] - cosVal * imOdd - sinVal * reOdd;
+        }
+    }
+
+    /** Exact port of whisper.cpp's dft(). */
+    private static void dftCpp(final float[] in, final int n, final float[] out) {
+        int step = SIN_COS_N_COUNT / n;
+        for (int k = 0; k < n; k++) {
+            float sumRe = 0;
+            float sumIm = 0;
+            for (int j = 0; j < n; j++) {
+                int idx = (int) ((long) k * j * step % SIN_COS_N_COUNT);
+                sumRe += in[j] * COS_TABLE[idx];
+                sumIm -= in[j] * SIN_TABLE[idx];
+            }
+            out[2 * k] = sumRe;
+            out[2 * k + 1] = sumIm;
         }
     }
 
     static float[] hannWindow(final int n) {
         float[] w = new float[n];
         for (int i = 0; i < n; i++) {
-            w[i] = 0.5f * (1.0f - (float) Math.cos(2.0 * Math.PI * i / n));
+            // Match whisper.cpp: 0.5 * (1.0 - cosf(2*PI*i/n))
+            // Use COS_TABLE for bit-parity with whisper.cpp's cosf
+            float cosVal = (n == SIN_COS_N_COUNT) ? COS_TABLE[i] : (float) Math.cos(2.0 * Math.PI * i / n);
+            w[i] = (float) (0.5 * (1.0 - cosVal));
         }
         return w;
     }

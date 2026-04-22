@@ -21,6 +21,7 @@
     <suppress files="Conv1d\.java" checks="NestedForDepth|SeparatorWrap"/>
     <suppress files="MultiHeadAttention\.java" checks="ExecutableStatementCount|NestedIfDepth|MultipleStringLiterals|CyclomaticComplexity|NestedForDepth|JavaNCSS|NPathComplexity"/>
     <suppress files="WhisperDecoder\.java" checks="ParameterNumber|CyclomaticComplexity|NPathComplexity|ReturnCount|ExecutableStatementCount|JavaNCSS|MethodLength|VariableDeclarationUsageDistance|NestedForDepth|TrailingComment|FinalParameters|LeftCurly"/>
+    <suppress files="Tensor\.java" checks="JavaNCSS"/>
     <suppress files="Alignment\.java" checks="ReturnCount|CyclomaticComplexity|NPathComplexity|ExecutableStatementCount|NestedForDepth|FinalParameters|TrailingComment|OneStatementPerLine"/>
     <suppress files="SimdOps\.java" checks=".*"/>
     <suppress files="VectorSimdOps\.java" checks=".*"/>

@@ -112,18 +112,17 @@ public final class DumpDecoderStages {
         var query = (com.sparrowlogic.whisper4j.nn.Linear) queryField.get(attn);
         var wt = query.weightT();
         // weightT is the pre-transposed weight (inF, outF)
-        // Row 0 of weightT = column 0 of original weight
         var fl2 = java.lang.foreign.ValueLayout.JAVA_FLOAT_UNALIGNED
                 .withOrder(java.nio.ByteOrder.LITTLE_ENDIAN);
         int inF = wt.dim(0);
         int outF = wt.dim(1);
         System.out.printf("dec.block0.attn.query.weightT shape=[%d,%d]%n", inF, outF);
-        System.out.printf("  weightT[0,:4]=[%.8f, %.8f, %.8f, %.8f]%n",
+        System.out.printf("  weight[0,:4]=[%.8f, %.8f, %.8f, %.8f]%n",
                 wt.segment().get(fl2, 0), wt.segment().get(fl2, 4),
                 wt.segment().get(fl2, 8), wt.segment().get(fl2, 12));
         // Row 1
         long row1 = (long) outF * 4;
-        System.out.printf("  weightT[1,:4]=[%.8f, %.8f, %.8f, %.8f]%n",
+        System.out.printf("  weight[1,:4]=[%.8f, %.8f, %.8f, %.8f]%n",
                 wt.segment().get(fl2, row1), wt.segment().get(fl2, row1 + 4),
                 wt.segment().get(fl2, row1 + 8), wt.segment().get(fl2, row1 + 12));
 

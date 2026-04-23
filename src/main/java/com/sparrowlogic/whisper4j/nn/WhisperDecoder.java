@@ -138,7 +138,8 @@ public final class WhisperDecoder {
             if (best == null || result.avgLogprob > best.avgLogprob) {
                 best = result;
             }
-            if (temp == 0.0f && result.compressionRatio <= 2.4f) {
+            if (temp == 0.0f && result.compressionRatio <= 2.4f
+                    && !(result.tokens.length > 32 && result.entropy < 2.4f)) {
                 break;
             }
             if (temp > 0.0f && result.avgLogprob < best.avgLogprob - 1.0f) {
@@ -199,7 +200,8 @@ public final class WhisperDecoder {
         int[] result = new int[genCount];
         System.arraycopy(generated, 0, result, 0, genCount);
         float avgLp = genCount > 0 ? (float) (sumLogprob / genCount) : 0;
-        return new DecodeResult(result, avgLp, compressionRatio(result), noSpeechProb, temperature);
+        return new DecodeResult(result, avgLp, compressionRatio(result), noSpeechProb, temperature,
+                tokenEntropy(result));
     }
 
     /**
@@ -388,7 +390,8 @@ public final class WhisperDecoder {
         int[] bestTokens = finishedTokens.get(bestIdx);
         float avgLp = bestTokens.length > 0
                 ? (float) (finishedLogprobs.get(bestIdx) / bestTokens.length) : 0;
-        return new DecodeResult(bestTokens, avgLp, compressionRatio(bestTokens), noSpeechProb, 0.0f);
+        return new DecodeResult(bestTokens, avgLp, compressionRatio(bestTokens), noSpeechProb, 0.0f,
+                tokenEntropy(bestTokens));
     }
 
     /** Compute log-softmax over logits array. */
@@ -434,7 +437,27 @@ public final class WhisperDecoder {
         if (r.compressionRatio > 2.4f) {
             return !(r.noSpeechProb > 0.6f && r.avgLogprob < -1.0f);
         }
+        // Entropy-based repetition detection (matching whisper.cpp entropy_thold=2.4)
+        if (r.tokens.length > 32 && r.entropy < 2.4f) {
+            return true;
+        }
         return r.avgLogprob < -1.0f && !(r.noSpeechProb > 0.6f);
+    }
+
+    /** Compute token entropy of last 32 tokens (matching whisper.cpp). */
+    static float tokenEntropy(final int[] tokens) {
+        int n = Math.min(32, tokens.length);
+        int start = tokens.length - n;
+        java.util.Map<Integer, Integer> counts = new java.util.HashMap<>();
+        for (int i = start; i < tokens.length; i++) {
+            counts.merge(tokens[i], 1, Integer::sum);
+        }
+        double entropy = 0.0;
+        for (int count : counts.values()) {
+            double p = count / (double) n;
+            entropy -= p * Math.log(p);
+        }
+        return (float) entropy;
     }
 
     private float collectNoSpeechProb(final Tensor logits, final int noSpeechToken, final int nVocab) {
@@ -673,5 +696,6 @@ public final class WhisperDecoder {
 
     /** Decode result with metadata for temperature fallback decisions. */
     public record DecodeResult(int[] tokens, float avgLogprob,
-                               float compressionRatio, float noSpeechProb, float temperature) { }
+                               float compressionRatio, float noSpeechProb, float temperature,
+                               float entropy) { }
 }

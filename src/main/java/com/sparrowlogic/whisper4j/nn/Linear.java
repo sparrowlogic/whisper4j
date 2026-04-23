@@ -5,20 +5,23 @@ import com.sparrowlogic.whisper4j.tensor.Tensor;
 
 /**
  * y = x @ W^T + b.
- * Weight is pre-transposed at construction time for optimal BLAS performance.
- * This avoids the CblasTrans flag overhead on every forward call.
+ * Uses CblasTrans on the original weight to match whisper.cpp's BLAS calling convention.
+ * Also stores the pre-transposed weight for MultiHeadAttention's fused QKV construction.
  */
 public final class Linear {
-    /** Pre-transposed weight: (inFeatures, outFeatures) for zero-copy BLAS matmul. */
+    /** Original weight: (outFeatures, inFeatures). */
+    private final Tensor weight;
+    /** Pre-transposed weight: (inFeatures, outFeatures) for fused QKV. */
     private final Tensor weightT;
     private final @Nullable Tensor bias;
 
     public Linear(final Tensor weight, final @Nullable Tensor bias) {
-        // Pre-transpose and ensure native memory for zero-copy BLAS
+        this.weight = weight;
         this.weightT = weight.transposeNative();
         this.bias = bias;
     }
 
+    /** Pre-transposed weight for fused QKV construction. */
     public Tensor weightT() {
         return this.weightT;
     }
@@ -27,9 +30,9 @@ public final class Linear {
         return this.bias;
     }
 
-    /** Compute {@code x @ W^T + b}. */
+    /** Compute {@code x @ W^T + b} using CblasTrans to match whisper.cpp. */
     public Tensor forward(final Tensor x) {
-        Tensor out = x.matmul(this.weightT);
+        Tensor out = x.matmulTransB(this.weight, 1.0f);
         return this.bias != null ? out.addInPlace(this.bias) : out;
     }
 }

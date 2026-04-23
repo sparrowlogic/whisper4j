@@ -557,10 +557,24 @@ public final class Tensor {
 
     private static float[] buildGeluTable() {
         float[] table = new float[65536];
+        try (var is = Tensor.class.getResourceAsStream("/data/gelu_table_f16.bin")) {
+            if (is != null) {
+                byte[] data = is.readAllBytes();
+                var buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                for (int i = 0; i < 65536; i++) {
+                    table[i] = buf.getFloat();
+                }
+                return table;
+            }
+        } catch (final java.io.IOException e) {
+            // fall through to computed table
+        }
+        // Fallback: compute (won't match whisper.cpp's tanhf exactly)
         float s = (float) Math.sqrt(2.0 / Math.PI);
         for (int i = 0; i < 65536; i++) {
             float x = Float.float16ToFloat((short) i);
-            table[i] = 0.5f * x * (1.0f + (float) Math.tanh(s * (x + 0.044715f * x * x * x)));
+            float gelu = 0.5f * x * (1.0f + (float) Math.tanh(s * (x + 0.044715f * x * x * x)));
+            table[i] = Float.float16ToFloat(Float.floatToFloat16(gelu));
         }
         return table;
     }
@@ -577,11 +591,13 @@ public final class Tensor {
             MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
             for (int j = 0; j < len; j++) {
                 float x = buf[j];
-                // Exact GELU: x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-                // Matching PyTorch's default GELU (tanh approximation)
-                double x3 = (double) x * x * x;
-                double inner = 0.7978845608028654 * (x + 0.044715 * x3);
-                obuf[j] = (float) (0.5 * x * (1.0 + Math.tanh(inner)));
+                if (x <= -10.0f) {
+                    obuf[j] = 0.0f;
+                } else if (x >= 10.0f) {
+                    obuf[j] = x;
+                } else {
+                    obuf[j] = GELU_TABLE[Short.toUnsignedInt(Float.floatToFloat16(x))];
+                }
             }
             MemorySegment.copy(obuf, 0, out.segment, FLOAT_LE, byteOff, len);
         }
@@ -598,9 +614,29 @@ public final class Tensor {
             MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
             for (int j = 0; j < len; j++) {
                 float x = buf[j];
-                double x3 = (double) x * x * x;
-                double inner = 0.7978845608028654 * (x + 0.044715 * x3);
-                buf[j] = (float) (0.5 * x * (1.0 + Math.tanh(inner)));
+                if (x <= -10.0f) {
+                    buf[j] = 0.0f;
+                } else if (x >= 10.0f) {
+                    buf[j] = x;
+                } else {
+                    buf[j] = GELU_TABLE[Short.toUnsignedInt(Float.floatToFloat16(x))];
+                }
+            }
+            MemorySegment.copy(buf, 0, this.segment, FLOAT_LE, byteOff, len);
+        }
+        return this;
+    }
+
+    /** Round-trip through FP16 to match whisper.cpp's ggml_cast(itype=F16) on K/V in attention. */
+    public Tensor roundToF16InPlace() {
+        int chunk = 4096;
+        float[] buf = new float[chunk];
+        for (int pos = 0; pos < this.size; pos += chunk) {
+            int len = Math.min(chunk, this.size - pos);
+            long byteOff = (long) pos * Float.BYTES;
+            MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
+            for (int j = 0; j < len; j++) {
+                buf[j] = Float.float16ToFloat(Float.floatToFloat16(buf[j]));
             }
             MemorySegment.copy(buf, 0, this.segment, FLOAT_LE, byteOff, len);
         }
@@ -664,6 +700,15 @@ public final class Tensor {
         int lastDim = this.shape[this.shape.length - 1];
         int outer = this.size / lastDim;
         Tensor out = Tensor.allocateNative(this.shape.clone());
+
+        if (AccelerateBlas.isAvailable() && this.segment.isNative()) {
+            MemorySegment gSeg = ensureNative(gamma.segment(), gamma.size());
+            MemorySegment bSeg = ensureNative(beta.segment(), beta.size());
+            AccelerateBlas.layerNorm(this.segment, out.segment,
+                    gSeg, bSeg, outer, lastDim, eps);
+            return out;
+        }
+
         float[] row = new float[lastDim];
         for (int i = 0; i < outer; i++) {
             long byteOff = (long) i * lastDim * Float.BYTES;

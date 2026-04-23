@@ -373,7 +373,7 @@ public final class WhisperModel implements AutoCloseable {
             // Build prompt with optional previous context
             int[] prompt = this.buildPromptWithContext(opts, previousTokens);
 
-            int maxTokens = dims.nTextCtx() / 2;
+            int maxTokens = dims.nTextCtx() / 2 - 4;
             if (segmentSize < nFrames) {
                 maxTokens = Math.max(8, maxTokens * segmentSize / nFrames);
             }
@@ -403,46 +403,57 @@ public final class WhisperModel implements AutoCloseable {
             }
 
             // Extract text, create segments, and advance seek
-            int[] textTokens = filterTextTokens(tokens, tsBegin);
-            String text = tokenizer.decode(textTokens).trim();
+            if (tsBegin > 0) {
+                // Timestamp mode: parse timestamp tokens for sub-segments and seek
+                int[] textTokens = filterTextTokens(tokens, tsBegin);
+                String text = tokenizer.decode(textTokens).trim();
 
-            // Find consecutive timestamp pairs
-            List<Integer> consecutive = new ArrayList<>();
-            for (int i = 0; i < tokens.length - 1; i++) {
-                if (tokens[i] >= tsBegin && tokens[i + 1] >= tsBegin) {
-                    consecutive.add(i + 1);
+                List<Integer> consecutive = new ArrayList<>();
+                for (int i = 0; i < tokens.length - 1; i++) {
+                    if (tokens[i] >= tsBegin && tokens[i + 1] >= tsBegin) {
+                        consecutive.add(i + 1);
+                    }
                 }
-            }
 
-            if (!consecutive.isEmpty()) {
-                // Has consecutive timestamp pairs — create sub-segments
-                int lastSlice = 0;
-                for (int sliceEnd : consecutive) {
-                    int[] slice = java.util.Arrays.copyOfRange(tokens, lastSlice, sliceEnd);
-                    float start = timeOffset;
-                    float end = timeOffset + 30.0f;
-                    for (int tok : slice) {
-                        if (tok >= tsBegin) { start = timeOffset + (tok - tsBegin) * timePrecision; break; }
+                if (!consecutive.isEmpty()) {
+                    int lastSlice = 0;
+                    for (int sliceEnd : consecutive) {
+                        int[] slice = java.util.Arrays.copyOfRange(tokens, lastSlice, sliceEnd);
+                        float start = timeOffset;
+                        float end = timeOffset + 30.0f;
+                        for (int tok : slice) {
+                            if (tok >= tsBegin) {
+                                start = timeOffset + (tok - tsBegin) * timePrecision; break;
+                            }
+                        }
+                        for (int j = slice.length - 1; j >= 0; j--) {
+                            if (slice[j] >= tsBegin) {
+                                end = timeOffset + (slice[j] - tsBegin) * timePrecision; break;
+                            }
+                        }
+                        int[] sliceText = filterTextTokens(slice, tsBegin);
+                        String sliceStr = tokenizer.decode(sliceText).trim();
+                        if (!sliceStr.isEmpty()) {
+                            segments.add(new Segment(++segId, start, Math.min(end, duration),
+                                    sliceStr, sliceText));
+                        }
+                        lastSlice = sliceEnd;
                     }
-                    for (int j = slice.length - 1; j >= 0; j--) {
-                        if (slice[j] >= tsBegin) { end = timeOffset + (slice[j] - tsBegin) * timePrecision; break; }
+                    int lastTsValue = tokens[consecutive.getLast()] - tsBegin;
+                    seek += Math.max(lastTsValue * inputStride, inputStride);
+                } else {
+                    if (!text.isEmpty()) {
+                        float segEnd = Math.min(timeOffset + segmentSize * 160.0f / 16000.0f, duration);
+                        segments.add(new Segment(++segId, timeOffset, segEnd, text, textTokens));
                     }
-                    int[] sliceText = filterTextTokens(slice, tsBegin);
-                    String sliceStr = tokenizer.decode(sliceText).trim();
-                    if (!sliceStr.isEmpty()) {
-                        segments.add(new Segment(++segId, start, Math.min(end, duration),
-                                sliceStr, sliceText));
-                    }
-                    lastSlice = sliceEnd;
+                    seek += segmentSize;
                 }
-                // Seek to last consecutive timestamp
-                int lastTsValue = tokens[consecutive.getLast()] - tsBegin;
-                seek += Math.max(lastTsValue * inputStride, inputStride);
             } else {
-                // No consecutive timestamps — single segment, advance full chunk
+                // No-timestamps mode: one segment per chunk, always advance full chunk
+                String text = tokenizer.decode(tokens).trim();
                 if (!text.isEmpty()) {
                     float segEnd = Math.min(timeOffset + segmentSize * 160.0f / 16000.0f, duration);
-                    segments.add(new Segment(++segId, timeOffset, segEnd, text, textTokens));
+                    segments.add(new Segment(++segId, timeOffset, segEnd, text, tokens));
                 }
                 seek += segmentSize;
             }

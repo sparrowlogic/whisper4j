@@ -68,10 +68,6 @@ public final class WhisperEncoder {
                     i + 1, this.blocks.length, System.currentTimeMillis() - blockStart, x));
         }
         Tensor out = this.lnPost.forward(x);
-        // Debug: print first few values of encoder output
-        float[] d = out.data();
-        LOG.fine("Encoder output: " + out + " first8=[%.4f, %.4f, %.4f, %.4f, %.4f, %.4f, %.4f, %.4f]"
-                .formatted(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
         return out;
     }
 

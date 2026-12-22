@@ -24,6 +24,8 @@ public final class MultiHeadAttention {
     private final Linear key;
     private final Linear value;
     private final Linear out;
+    private final Tensor fusedQkvW;
+    private final Tensor fusedQkvB;
 
     public MultiHeadAttention(final int nHead, final Linear query, final Linear key,
                               final Linear value, final Linear out) {
@@ -32,6 +34,48 @@ public final class MultiHeadAttention {
         this.key = key;
         this.value = value;
         this.out = out;
+        this.fusedQkvW = buildFusedW(query, key, value);
+        this.fusedQkvB = buildFusedB(query, key, value);
+    }
+
+    private static Tensor buildFusedW(final Linear q, final Linear k, final Linear v) {
+        Tensor qw = q.weightT();
+        Tensor kw = k.weightT();
+        Tensor vw = v.weightT();
+        int inF = qw.dim(0);
+        int outF = qw.dim(1);
+        Tensor f = Tensor.allocatePersistent(inF, 3 * outF);
+        long rb = (long) outF * Float.BYTES;
+        for (int i = 0; i < inF; i++) {
+            long s = (long) i * outF * Float.BYTES;
+            long d = (long) i * 3 * outF * Float.BYTES;
+            MemorySegment.copy(qw.segment(), s, f.segment(), d, rb);
+            MemorySegment.copy(kw.segment(), s, f.segment(), d + rb, rb);
+            MemorySegment.copy(vw.segment(), s, f.segment(), d + 2 * rb, rb);
+        }
+        return f;
+    }
+
+    private static Tensor buildFusedB(final Linear q, final Linear k, final Linear v) {
+        Tensor qb = q.bias();
+        Tensor kb = k.bias();
+        Tensor vb = v.bias();
+        if (qb == null && kb == null && vb == null) {
+            return null;
+        }
+        int outF = qb != null ? qb.size() : (kb != null ? kb.size() : vb.size());
+        Tensor f = Tensor.allocatePersistent(3 * outF);
+        long bytes = (long) outF * Float.BYTES;
+        if (qb != null) {
+            MemorySegment.copy(qb.segment(), 0, f.segment(), 0, bytes);
+        }
+        if (kb != null) {
+            MemorySegment.copy(kb.segment(), 0, f.segment(), bytes, bytes);
+        }
+        if (vb != null) {
+            MemorySegment.copy(vb.segment(), 0, f.segment(), 2 * bytes, bytes);
+        }
+        return f;
     }
 
     @SuppressWarnings("checkstyle:NestedIfDepth")
@@ -56,10 +100,16 @@ public final class MultiHeadAttention {
             kr = kvCache.get(krKey);
             vr = kvCache.get(vrKey);
         } else if (kvCache != null && xa == null && kvCache.containsKey(krKey)) {
-            Tensor newK = this.key.forward(x);
-            Tensor newV = this.value.forward(x);
-            Tensor newKr = newK.rearrangeToHeads(batch, qLen, this.nHead, headDim);
-            Tensor newVr = newV.rearrangeToHeads(batch, qLen, this.nHead, headDim);
+            // Self-attention with cache: fused QKV = 1 BLAS call instead of 3
+            Tensor qkv = x.matmul(this.fusedQkvW);
+            if (this.fusedQkvB != null) {
+                qkv = qkv.addInPlace(this.fusedQkvB);
+            }
+            q = qkv.sliceLast(0, state);
+            Tensor newKr = qkv.sliceLast(state, 2 * state)
+                    .rearrangeToHeads(batch, qLen, this.nHead, headDim);
+            Tensor newVr = qkv.sliceLast(2 * state, 3 * state)
+                    .rearrangeToHeads(batch, qLen, this.nHead, headDim);
             kr = appendHeadsCache(kvCache, krKey, newKr);
             vr = appendHeadsCache(kvCache, vrKey, newVr);
         } else {
@@ -133,14 +183,14 @@ public final class MultiHeadAttention {
 
     /**
      * Append new rearranged-heads data to existing cache.
-     * Matches Python whisper reference: torch.cat([cache, output], dim=1).
      * Cache layout: (batch*nHead, seqLen, headDim) — contiguous per head.
-     * Allocates a new result tensor each step (same as torch.cat).
+     * Uses persistent allocation to reduce GC pressure during decode steps.
      */
     private static Tensor appendHeadsCache(final Map<String, Tensor> cache, final String key,
                                            final Tensor newVal) {
         Tensor existing = cache.get(key);
         if (existing == null) {
+            // First call: store directly (already persistent from rearrangeToHeads)
             cache.put(key, newVal);
             return newVal;
         }
@@ -151,7 +201,8 @@ public final class MultiHeadAttention {
         int totalLen = existLen + newLen;
         long hdBytes = (long) headDim * Float.BYTES;
 
-        Tensor result = Tensor.allocateNative(batchHeads, totalLen, headDim);
+        // Use persistent allocation to avoid GC pressure during autoregressive decode
+        Tensor result = Tensor.allocatePersistent(batchHeads, totalLen, headDim);
         for (int h = 0; h < batchHeads; h++) {
             long dstOff = (long) h * totalLen * hdBytes;
             MemorySegment.copy(existing.segment(), (long) h * existLen * hdBytes,

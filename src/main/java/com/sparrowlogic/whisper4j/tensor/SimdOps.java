@@ -15,6 +15,8 @@ final class SimdOps {
     private static final Logger LOG = Logger.getLogger(SimdOps.class.getName());
     static final ValueLayout.OfFloat FLOAT_LE =
             ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    static final ValueLayout.OfShort SHORT_LE =
+            ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private static final SimdOps INSTANCE;
     private static final boolean VECTOR_API_AVAILABLE;
@@ -60,6 +62,27 @@ final class SimdOps {
             return this.delegate.dot(a, aByteOff, b, bByteOff, len);
         }
         return scalarDot(a, aByteOff, b, bByteOff, len);
+    }
+
+    // ---- F32·F16 dot product (dequantizes F16 on-the-fly, halves bandwidth) ----
+
+    float dotF16(final MemorySegment a, final long aByteOff,
+                 final MemorySegment bF16, final long bByteOff, final int len) {
+        if (this.delegate != null) {
+            return this.delegate.dotF16(a, aByteOff, bF16, bByteOff, len);
+        }
+        return scalarDotF16(a, aByteOff, bF16, bByteOff, len);
+    }
+
+    static float scalarDotF16(final MemorySegment a, final long aByteOff,
+                              final MemorySegment bF16, final long bByteOff, final int len) {
+        float sum = 0;
+        for (int i = 0; i < len; i++) {
+            float ai = a.get(FLOAT_LE, aByteOff + (long) i * Float.BYTES);
+            float bi = Float.float16ToFloat(bF16.get(SHORT_LE, bByteOff + (long) i * 2));
+            sum += ai * bi;
+        }
+        return sum;
     }
 
     // ---- Binary add (same-size) ----
@@ -232,6 +255,8 @@ final class SimdOps {
     /** Interface for the Vector API delegate — loaded reflectively. */
     interface VectorOpsDelegate {
         float dot(MemorySegment a, long aByteOff, MemorySegment b, long bByteOff, int len);
+        /** Dot product: F32 vector a · F16 vector b (dequantizes b on-the-fly). */
+        float dotF16(MemorySegment a, long aByteOff, MemorySegment bF16, long bByteOff, int len);
         void add(MemorySegment a, MemorySegment b, MemorySegment out, int len);
         void addOffset(MemorySegment a, long aOff, MemorySegment b, long bOff,
                        MemorySegment out, long oOff, int len);

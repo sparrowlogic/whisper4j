@@ -198,7 +198,11 @@ public final class GgmlLoader implements ModelLoader {
                     throw oom; // caught by load()
                 }
                 dequantize(seg, pos, ttype, nElements, outSeg);
-                tensor = Tensor.ofSegment(outSeg, shape);
+                if (ttype == GGML_TYPE_F16) {
+                    tensor = Tensor.ofF16Segment(outSeg, seg.asSlice(pos, dataSize), shape);
+                } else {
+                    tensor = Tensor.ofSegment(outSeg, shape);
+                }
             }
             pos += dataSize;
 

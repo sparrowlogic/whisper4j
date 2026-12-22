@@ -22,9 +22,15 @@ public final class Tensor {
     private final int[] shape;
     private final int[] strides;
     private final int size;
+    private final MemorySegment f16Segment;
 
     private Tensor(final MemorySegment segment, final int[] shape) {
+        this(segment, null, shape);
+    }
+
+    private Tensor(final MemorySegment segment, final MemorySegment f16Segment, final int[] shape) {
         this.segment = segment;
+        this.f16Segment = f16Segment;
         this.shape = shape;
         this.strides = computeStrides(shape);
         this.size = elementCount(shape);
@@ -50,6 +56,18 @@ public final class Tensor {
 
     public static Tensor ofSegment(final MemorySegment segment, final int... shape) {
         return new Tensor(segment, shape);
+    }
+
+    /** Tensor with both F32 (for BLAS) and F16 (for bandwidth-efficient M=1 matmul). */
+    public static Tensor ofF16Segment(final MemorySegment f32Segment,
+                                      final MemorySegment f16Segment,
+                                      final int... shape) {
+        return new Tensor(f32Segment, f16Segment, shape);
+    }
+
+    /** The F16 backing segment, or null. Each element is 2 bytes (IEEE 754 half). */
+    public MemorySegment f16Segment() {
+        return this.f16Segment;
     }
 
     /** Allocate off-heap tensor, optionally zeroed. */
@@ -187,6 +205,34 @@ public final class Tensor {
         return new Tensor(this.segment.asSlice(byteOff, byteLen), this.concatShape(to - from));
     }
 
+    /**
+     * Slice along the last dimension: extracts columns [from, to) from each row.
+     * For single-row tensors (batch*seq=1), this is zero-copy via asSlice.
+     * For multi-row, requires a strided copy.
+     */
+    public Tensor sliceLast(final int from, final int to) {
+        int lastDim = this.shape[this.shape.length - 1];
+        int sliceWidth = to - from;
+        int outerSize = this.size / lastDim;
+        int[] newShape = this.shape.clone();
+        newShape[newShape.length - 1] = sliceWidth;
+        // Fast path: single row — contiguous, zero-copy
+        if (outerSize == 1) {
+            long byteOff = (long) from * Float.BYTES;
+            long byteLen = (long) sliceWidth * Float.BYTES;
+            return new Tensor(this.segment.asSlice(byteOff, byteLen), newShape);
+        }
+        // Multi-row: strided copy
+        Tensor out = Tensor.allocateNative(newShape);
+        long sliceBytes = (long) sliceWidth * Float.BYTES;
+        for (int i = 0; i < outerSize; i++) {
+            long srcOff = ((long) i * lastDim + from) * Float.BYTES;
+            long dstOff = (long) i * sliceWidth * Float.BYTES;
+            MemorySegment.copy(this.segment, srcOff, out.segment, dstOff, sliceBytes);
+        }
+        return out;
+    }
+
     /** Transpose last two dimensions — direct segment-to-segment copy. */
     public Tensor transpose() {
         int rows = this.shape[this.shape.length - 2];
@@ -312,7 +358,7 @@ public final class Tensor {
      * B shape: (..., N, K) — BLAS transposes internally, no allocation needed.
      * Result: (..., M, N).
      */
-    @SuppressWarnings("checkstyle:LocalVariableName")
+    @SuppressWarnings({"checkstyle:LocalVariableName", "checkstyle:NPathComplexity"})
     public Tensor matmulTransB(final Tensor b, final float alpha) {
         int M = this.shape[this.shape.length - 2];
         int K = this.shape[this.shape.length - 1];
@@ -322,6 +368,25 @@ public final class Tensor {
         }
         int batch = this.size / (M * K);
         Tensor out = Tensor.allocateNative(this.matmulShape(M, N));
+
+        // M=1 F16 fast path: dot product directly from F16 weights, halving bandwidth.
+        // Only used when BLAS is not available — on Apple Silicon, AMX-accelerated
+        // BLAS is faster than NEON even with the F32 bandwidth overhead.
+        if (M == 1 && b.f16Segment() != null && !AccelerateBlas.isAvailable()) {
+            boolean bBatched = b.size > N * K;
+            SimdOps simd = SimdOps.get();
+            for (int bi = 0; bi < batch; bi++) {
+                long aOff = (long) bi * K * Float.BYTES;
+                long bBase = bBatched ? (long) bi * N * K * 2 : 0; // F16 = 2 bytes
+                long cOff = (long) bi * N * Float.BYTES;
+                for (int j = 0; j < N; j++) {
+                    float dot = simd.dotF16(this.segment, aOff,
+                            b.f16Segment(), bBase + (long) j * K * 2, K);
+                    out.segment.set(FLOAT_LE, cOff + (long) j * Float.BYTES, dot * alpha);
+                }
+            }
+            return out;
+        }
 
         // M=1 SIMD fallback when BLAS not available
         if (M == 1 && !AccelerateBlas.isAvailable()) {
@@ -492,10 +557,24 @@ public final class Tensor {
 
     private static float[] buildGeluTable() {
         float[] table = new float[65536];
+        try (var is = Tensor.class.getResourceAsStream("/data/gelu_table_f16.bin")) {
+            if (is != null) {
+                byte[] data = is.readAllBytes();
+                var buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                for (int i = 0; i < 65536; i++) {
+                    table[i] = buf.getFloat();
+                }
+                return table;
+            }
+        } catch (final java.io.IOException e) {
+            // fall through to computed table
+        }
+        // Fallback: compute (won't match whisper.cpp's tanhf exactly)
         float s = (float) Math.sqrt(2.0 / Math.PI);
         for (int i = 0; i < 65536; i++) {
             float x = Float.float16ToFloat((short) i);
-            table[i] = 0.5f * x * (1.0f + (float) Math.tanh(s * (x + 0.044715f * x * x * x)));
+            float gelu = 0.5f * x * (1.0f + (float) Math.tanh(s * (x + 0.044715f * x * x * x)));
+            table[i] = Float.float16ToFloat(Float.floatToFloat16(gelu));
         }
         return table;
     }
@@ -511,9 +590,14 @@ public final class Tensor {
             long byteOff = (long) pos * Float.BYTES;
             MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
             for (int j = 0; j < len; j++) {
-                // Convert to F16 index for table lookup
-                short f16 = Float.floatToFloat16(buf[j]);
-                obuf[j] = GELU_TABLE[Short.toUnsignedInt(f16)];
+                float x = buf[j];
+                if (x <= -10.0f) {
+                    obuf[j] = 0.0f;
+                } else if (x >= 10.0f) {
+                    obuf[j] = x;
+                } else {
+                    obuf[j] = GELU_TABLE[Short.toUnsignedInt(Float.floatToFloat16(x))];
+                }
             }
             MemorySegment.copy(obuf, 0, out.segment, FLOAT_LE, byteOff, len);
         }
@@ -529,8 +613,30 @@ public final class Tensor {
             long byteOff = (long) pos * Float.BYTES;
             MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
             for (int j = 0; j < len; j++) {
-                short f16 = Float.floatToFloat16(buf[j]);
-                buf[j] = GELU_TABLE[Short.toUnsignedInt(f16)];
+                float x = buf[j];
+                if (x <= -10.0f) {
+                    buf[j] = 0.0f;
+                } else if (x >= 10.0f) {
+                    buf[j] = x;
+                } else {
+                    buf[j] = GELU_TABLE[Short.toUnsignedInt(Float.floatToFloat16(x))];
+                }
+            }
+            MemorySegment.copy(buf, 0, this.segment, FLOAT_LE, byteOff, len);
+        }
+        return this;
+    }
+
+    /** Round-trip through FP16 to match whisper.cpp's ggml_cast(itype=F16) on K/V in attention. */
+    public Tensor roundToF16InPlace() {
+        int chunk = 4096;
+        float[] buf = new float[chunk];
+        for (int pos = 0; pos < this.size; pos += chunk) {
+            int len = Math.min(chunk, this.size - pos);
+            long byteOff = (long) pos * Float.BYTES;
+            MemorySegment.copy(this.segment, FLOAT_LE, byteOff, buf, 0, len);
+            for (int j = 0; j < len; j++) {
+                buf[j] = Float.float16ToFloat(Float.floatToFloat16(buf[j]));
             }
             MemorySegment.copy(buf, 0, this.segment, FLOAT_LE, byteOff, len);
         }
@@ -594,6 +700,15 @@ public final class Tensor {
         int lastDim = this.shape[this.shape.length - 1];
         int outer = this.size / lastDim;
         Tensor out = Tensor.allocateNative(this.shape.clone());
+
+        if (AccelerateBlas.isAvailable() && this.segment.isNative()) {
+            MemorySegment gSeg = ensureNative(gamma.segment(), gamma.size());
+            MemorySegment bSeg = ensureNative(beta.segment(), beta.size());
+            AccelerateBlas.layerNorm(this.segment, out.segment,
+                    gSeg, bSeg, outer, lastDim, eps);
+            return out;
+        }
+
         float[] row = new float[lastDim];
         for (int i = 0; i < outer; i++) {
             long byteOff = (long) i * lastDim * Float.BYTES;

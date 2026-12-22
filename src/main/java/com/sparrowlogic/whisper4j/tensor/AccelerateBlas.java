@@ -31,12 +31,14 @@ final class AccelerateBlas {
     private static final MethodHandle SVDIV;
     private static final MethodHandle VSMUL;
     private static final MethodHandle VMUL;
+    private static final MethodHandle MEASQV;
     private static final boolean AVAILABLE;
 
     static {
         boolean avail = false;
         MethodHandle sgemm = null, vvexpf = null, maxv = null, vsadd = null;
         MethodHandle sve = null, vsdiv = null, svdiv = null, vsmul = null, vmul = null;
+        MethodHandle measqv = null;
         try {
             var a = SymbolLookup.libraryLookup(
                     "/System/Library/Frameworks/Accelerate.framework/Accelerate", Arena.global());
@@ -64,6 +66,8 @@ final class AccelerateBlas {
                     FunctionDescriptor.ofVoid(A, L, A, A, L, L));
             vmul = l.downcallHandle(a.find("vDSP_vmul").orElseThrow(),
                     FunctionDescriptor.ofVoid(A, L, A, L, A, L, L));
+            measqv = l.downcallHandle(a.find("vDSP_measqv").orElseThrow(),
+                    FunctionDescriptor.ofVoid(A, L, A, L));
             avail = true;
             LOG.info("Apple Accelerate loaded (BLAS + vDSP + vForce)");
         } catch (final Throwable t) {
@@ -71,6 +75,7 @@ final class AccelerateBlas {
         }
         SGEMM = sgemm; VVEXPF = vvexpf; MAXV = maxv; VSADD = vsadd;
         SVE = sve; VSDIV = vsdiv; SVDIV = svdiv; VSMUL = vsmul; VMUL = vmul;
+        MEASQV = measqv;
         AVAILABLE = avail;
     }
 
@@ -177,6 +182,63 @@ final class AccelerateBlas {
             if (t != null) {
                 try { t.join(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
+        }
+    }
+
+    /**
+     * Layer normalization matching whisper.cpp's GGML_USE_ACCELERATE path:
+     * vDSP_sve → mean, vDSP_vsadd → subtract mean, vDSP_measqv → variance,
+     * sqrtf → invStd, vDSP_vsmul → scale, vDSP_vmul → gamma.
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    static void layerNorm(final MemorySegment src, final MemorySegment dst,
+                          final MemorySegment gamma, final MemorySegment beta,
+                          final int rows, final int cols, final float eps) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment sumBuf = arena.allocate(ValueLayout.JAVA_FLOAT);
+            MemorySegment varBuf = arena.allocate(ValueLayout.JAVA_FLOAT);
+            MemorySegment scaleBuf = arena.allocate(ValueLayout.JAVA_FLOAT);
+            long stride = 1L;
+            long n = cols;
+            long rowBytes = (long) cols * Float.BYTES;
+
+            for (int r = 0; r < rows; r++) {
+                long off = (long) r * rowBytes;
+                MemorySegment xRow = src.asSlice(off, rowBytes);
+                MemorySegment yRow = dst.asSlice(off, rowBytes);
+
+                // sum = vDSP_sve(x); mean = sum/N
+                SVE.invokeExact(xRow, stride, sumBuf, n);
+                float negMean = -(sumBuf.get(ValueLayout.JAVA_FLOAT, 0) / cols);
+                scaleBuf.set(ValueLayout.JAVA_FLOAT, 0, negMean);
+
+                // y = x - mean
+                VSADD.invokeExact(xRow, stride, scaleBuf, yRow, stride, n);
+
+                // variance = measqv(y)
+                MEASQV.invokeExact(yRow, stride, varBuf, n);
+                float scale = 1.0f / (float) Math.sqrt(
+                        varBuf.get(ValueLayout.JAVA_FLOAT, 0) + eps);
+                scaleBuf.set(ValueLayout.JAVA_FLOAT, 0, scale);
+
+                // y *= scale
+                VSMUL.invokeExact(yRow, stride, scaleBuf, yRow, stride, n);
+
+                // y = y * gamma (element-wise)
+                VMUL.invokeExact(yRow, stride, gamma, stride, yRow, stride, n);
+
+                // y += beta (element-wise) — copy beta to heap, add, copy back
+                float[] yBuf = new float[cols];
+                float[] bBuf = new float[cols];
+                MemorySegment.copy(yRow, ValueLayout.JAVA_FLOAT_UNALIGNED, 0, yBuf, 0, cols);
+                MemorySegment.copy(beta, ValueLayout.JAVA_FLOAT_UNALIGNED, 0, bBuf, 0, cols);
+                for (int j = 0; j < cols; j++) {
+                    yBuf[j] += bBuf[j];
+                }
+                MemorySegment.copy(yBuf, 0, yRow, ValueLayout.JAVA_FLOAT_UNALIGNED, 0, cols);
+            }
+        } catch (Throwable t) {
+            throw new RuntimeException("layerNorm failed", t);
         }
     }
 }

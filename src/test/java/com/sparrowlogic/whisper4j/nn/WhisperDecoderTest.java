@@ -35,7 +35,7 @@ class WhisperDecoderTest {
     @Test
     void decodeResultRecord() {
         var r = new WhisperDecoder.DecodeResult(
-                new int[]{1, 2, 3}, -0.5f, 1.5f, 0.1f, 0.0f);
+                new int[]{1, 2, 3}, -0.5f, 1.5f, 0.1f, 0.0f, 1.0f);
         assertArrayEquals(new int[]{1, 2, 3}, r.tokens());
         assertEquals(-0.5f, r.avgLogprob());
         assertEquals(1.5f, r.compressionRatio());
